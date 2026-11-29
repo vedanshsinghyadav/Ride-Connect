@@ -1,0 +1,18 @@
+# RideConnect — Database Testing Plan
+
+All 12 required database integrity, concurrency, security, and privacy test cases.
+
+| ID | Test Case | Setup / Action | Expected Database / Transaction Outcome |
+|---|---|---|---|
+| **DB-01** | **Duplicate Accounts** | Attempt to insert two `users` rows with the same `email` (`synthetic.aarav@stu.upes.ac.in`) or two `student_profiles` with the same `sap_id_hash`. | PostgreSQL raises `unique_violation` (`23505`); second account is rejected. |
+| **DB-02** | **Invalid Student Verification** | Insert `student_verifications` with `status = 'PENDING'`, then transition to `'REJECTED'` with `rejection_reason` and `reviewed_by`. | `users.is_verified_student` remains `FALSE`; `audit_logs` records admin review action. |
+| **DB-03** | **Duplicate Join Requests** | Insert two `PENDING` `join_requests` for the same `(ride_id, requester_id)`. | Partial unique index `uq_join_req_active` raises `unique_violation`; re-request is only allowed after prior request is `WITHDRAWN` or `REJECTED`. |
+| **DB-04** | **Simultaneous Seat Acceptance** | Two concurrent transactions (`Tx1`, `Tx2`) run `SELECT ... FOR UPDATE` on a ride with `available_seats = 1` to accept two different `join_requests`. | `Tx1` acquires row lock, decrements `available_seats` to `0`, and sets `ride_status = 'FULL'`. `Tx2` unblocks, sees `available_seats = 0`, and rolls back cleanly. |
+| **DB-05** | **Overbooking Prevention** | Attempt `UPDATE rides SET available_seats = available_seats - 2` when `available_seats = 1`. | `CHECK (available_seats >= 0)` constraint (`23514`) rejects the update; zero overbooking possible. |
+| **DB-06** | **Cancelled Rides** | Ride owner transitions ride from `PUBLISHED` to `CANCELLED`. | `ride_status_history` logs transition; active `join_requests` transition to `CANCELLED`; active `ride_location_shares.expires_at` is expired immediately. |
+| **DB-07** | **Passenger Withdrawal** | Approved participant withdraws (`ride_participants.status = 'CANCELLED'`). | Inside transaction: `rides.available_seats` increments by `seats_allocated`, `ride_status` reverts from `'FULL'` to `'PUBLISHED'` if seats > 0, and `participation_history` logs change. |
+| **DB-08** | **Contribution Agreement Changes** | Passenger proposes custom amount; owner counters; both accept. | `contribution_agreements` retains every historical proposal row; `fare_contributions.agreed_amount` updates only when `accepted_by_owner AND accepted_by_passenger` are both `TRUE`. |
+| **DB-09** | **Payment Webhook Duplication** | Deliver identical Razorpay sandbox webhook event (`provider`, `external_event_id`) twice. | `UNIQUE (provider, external_event_id)` on `payment_webhook_events` rejects duplicate processing; `payments` is updated at most once. |
+| **DB-10** | **Unauthorised Document Access** | Non-owner student requests `student_verifications.id_doc_object_key` or `external_booking_refs.booking_ref_encrypted` of another user. | Service/DB access policy denies query; `audit_logs` records unauthorized attempt if triggered. |
+| **DB-11** | **Unauthorised Location Access** | Non-participant queries `ride_location_shares` for a ride, or participant queries after `expires_at < NOW()`. | Query returns `0` rows (`WHERE expires_at > NOW() AND consent_granted = TRUE` + participant membership check). |
+| **DB-12** | **Account Deletion & Retention** | User requests account deletion (`account_status = 'DELETED'`, `deleted_at = NOW()`). | `users.email`, `phone_encrypted`, and `student_profiles.full_name` are anonymized; `user_sessions` are revoked/deleted; `ride_location_shares` purged after retention window; anonymized `payments` & `audit_logs` remain intact. |
