@@ -1,20 +1,46 @@
-# Python
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
-venv/
+# Environment & Secrets (NEVER commit real secrets)
 .env
-
-# Node
-node_modules/
-/dist/
-/build/
-
-# Secrets
+.env.*
+!.env.example
 *.pem
 *.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
 
-# OS
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+coverage/
+dist/
+build/
+*.egg-info/
+
+# Node / Frontend / Mobile
+node_modules/
+frontend/dist/
+frontend/build/
+mobile/.expo/
+mobile/dist/
+*.tsbuildinfo
+
+# Local Databases, Uploads & Logs
+*.sqlite
+*.sqlite3
+*.db
+uploads/
+private_docs/
+*.log
+
+# OS & IDEs
 .DS_Store
 Thumbs.db
+.vscode/
+.idea/
