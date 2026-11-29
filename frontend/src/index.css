@@ -1,0 +1,7 @@
+/* Basic global styles */
+body {
+  margin: 0;
+  padding: 0;
+  background-color: #f5f8fa;
+  color: #222;
+}

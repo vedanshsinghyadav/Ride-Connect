@@ -1,0 +1,15 @@
+backend/
+├─ app/
+│  ├─ __init__.py
+│  ├─ main.py
+│  ├─ models.py
+│  ├─ schemas.py
+│  ├─ dependencies.py
+│  └─ router/
+│     ├─ __init__.py
+│     ├─ auth.py
+│     └─ rides.py
+├─ alembic/
+│  └─ env.py
+├─ requirements.txt
+└─ pyproject.toml
