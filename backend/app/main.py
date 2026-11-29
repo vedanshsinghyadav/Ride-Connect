@@ -1,7 +1,36 @@
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI()
+from app.core.config import get_settings
+from app.modules.auth.router import router as auth_router
+from app.modules.verification.router import router as verification_router
 
-@app.get("/api/v1/health")
-async def health_check():
-    return {"status": "ok"}
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+    app = FastAPI(
+        title="RideConnect API",
+        version="0.2.0",
+        description=(
+            "Student Ride Discovery & Sharing Platform (UPES & Dehradun) — "
+            "Model A (EXISTING_CAB) & Model B (PERSONAL_VEHICLE)"
+        ),
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins_list,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get(f"{settings.API_V1_PREFIX}/health", tags=["System"])
+    async def health_check() -> dict[str, str]:
+        return {"status": "ok", "service": "rideconnect-backend"}
+
+    app.include_router(auth_router, prefix=settings.API_V1_PREFIX)
+    app.include_router(verification_router, prefix=settings.API_V1_PREFIX)
+    return app
+
+
+app = create_app()

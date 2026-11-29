@@ -1,0 +1,41 @@
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    APP_ENV: str = "development"
+    APP_NAME: str = "RideConnect"
+    API_V1_PREFIX: str = "/api/v1"
+
+    DATABASE_URL: str = "sqlite:///./rideconnect_dev.db"
+    REDIS_URL: str = "redis://localhost:6379/0"
+
+    JWT_SECRET_KEY: str = "dev_only_secret_change_in_production_min_32_bytes"
+    JWT_ALGORITHM: str = "HS256"
+    JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
+    JWT_REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+
+    # Base64 urlsafe 32-byte Fernet key for dev; override via env in production
+    DATA_ENCRYPTION_KEY: str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+
+    ALLOWED_STUDENT_EMAIL_DOMAINS: str = "stu.upes.ac.in,ddn.upes.ac.in,upes.ac.in"
+    OTP_EXPIRE_MINUTES: int = 10
+    OTP_MAX_ATTEMPTS: int = 5
+
+    CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000"
+
+    @property
+    def allowed_domains_list(self) -> list[str]:
+        return [d.strip().lower() for d in self.ALLOWED_STUDENT_EMAIL_DOMAINS.split(",") if d.strip()]
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
