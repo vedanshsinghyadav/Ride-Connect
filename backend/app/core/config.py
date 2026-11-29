@@ -1,6 +1,10 @@
 from functools import lru_cache
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_DEV_JWT_DEFAULT = "dev_only_secret_change_in_production_min_32_bytes"
+_DEV_ENC_DEFAULT = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
 
 
 class Settings(BaseSettings):
@@ -13,19 +17,28 @@ class Settings(BaseSettings):
     DATABASE_URL: str = "sqlite:///./rideconnect_dev.db"
     REDIS_URL: str = "redis://localhost:6379/0"
 
-    JWT_SECRET_KEY: str = "dev_only_secret_change_in_production_min_32_bytes"
+    JWT_SECRET_KEY: str = _DEV_JWT_DEFAULT
     JWT_ALGORITHM: str = "HS256"
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
     JWT_REFRESH_TOKEN_EXPIRE_DAYS: int = 7
 
     # Base64 urlsafe 32-byte Fernet key for dev; override via env in production
-    DATA_ENCRYPTION_KEY: str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+    DATA_ENCRYPTION_KEY: str = _DEV_ENC_DEFAULT
 
     ALLOWED_STUDENT_EMAIL_DOMAINS: str = "stu.upes.ac.in,ddn.upes.ac.in,upes.ac.in"
     OTP_EXPIRE_MINUTES: int = 10
     OTP_MAX_ATTEMPTS: int = 5
 
     CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000"
+
+    @model_validator(mode="after")
+    def reject_dev_secrets_in_non_dev(self) -> "Settings":
+        if self.APP_ENV.lower() not in ("development", "test"):
+            if self.JWT_SECRET_KEY == _DEV_JWT_DEFAULT or len(self.JWT_SECRET_KEY) < 32:
+                raise ValueError("JWT_SECRET_KEY must be overridden with >= 32 chars in non-development environments")
+            if self.DATA_ENCRYPTION_KEY == _DEV_ENC_DEFAULT:
+                raise ValueError("DATA_ENCRYPTION_KEY must be overridden in non-development environments")
+        return self
 
     @property
     def allowed_domains_list(self) -> list[str]:

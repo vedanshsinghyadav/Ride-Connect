@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import get_db
+from app.core.rate_limit import rate_limiter
 from app.core.security import (
     create_access_token,
     create_refresh_token,
@@ -121,8 +122,10 @@ def register_student(payload: RegisterRequest, db: Session = Depends(get_db)) ->
 
 
 @router.post("/verify-otp", status_code=status.HTTP_200_OK)
-def verify_otp(payload: VerifyOTPRequest, db: Session = Depends(get_db)) -> dict[str, str | bool]:
+def verify_otp(payload: VerifyOTPRequest, request: Request, db: Session = Depends(get_db)) -> dict[str, str | bool]:
     email = str(payload.email).strip().lower()
+    ip_addr = request.client.host if request.client else "unknown"
+    rate_limiter.check(f"otp:{ip_addr}:{email}", max_requests=5, window_seconds=600)
     user = db.scalar(select(User).where(User.email == email))
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
@@ -164,8 +167,9 @@ def verify_otp(payload: VerifyOTPRequest, db: Session = Depends(get_db)) -> dict
 @router.post("/login", response_model=TokenResponse)
 def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)) -> TokenResponse:
     email = str(payload.email).strip().lower()
+    ip_addr = request.client.host if request.client else "unknown"
+    rate_limiter.check(f"login:{ip_addr}:{email}", max_requests=10, window_seconds=900)
     user = db.scalar(select(User).where(User.email == email))
-    ip_addr = request.client.host if request.client else None
     user_agent = request.headers.get("user-agent")
 
     recent_failures = db.scalars(

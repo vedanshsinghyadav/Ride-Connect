@@ -181,11 +181,21 @@ def update_ride(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Cannot edit ride in current status")
 
     if payload.departure_at is not None:
-        ride.departure_at = payload.departure_at
+        dep_aware = payload.departure_at if payload.departure_at.tzinfo else payload.departure_at.replace(tzinfo=UTC)
+        if dep_aware <= datetime.now(UTC):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="departure_at must be in the future"
+            )
+        ride.departure_at = dep_aware
     if payload.total_cost is not None:
         ride.total_cost = payload.total_cost
     if payload.suggested_contribution is not None:
         ride.suggested_contribution = payload.suggested_contribution
+    if float(ride.total_cost) > 0 and float(ride.suggested_contribution) > float(ride.total_cost):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="suggested_contribution cannot exceed total_cost",
+        )
     if payload.instructions is not None and ride.preferences:
         ride.preferences.instructions = payload.instructions
 
@@ -232,4 +242,14 @@ def get_ride_details(
     if not ride or ride.deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
     is_owner = ride.owner_id == current_user.id
+    if ride.ride_status == "DRAFT" and not is_owner:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
+    if not is_owner and ride.preferences:
+        user_gender = current_user.profile.gender if current_user.profile else None
+        if ride.preferences.female_only and user_gender != "FEMALE":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail="Ride restricted by female-only preference"
+            )
+        if ride.preferences.verified_students_only and not current_user.is_verified_student:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Verified student status required")
     return ok_response("Ride retrieved", data=_serialize_ride(ride, include_private_cab_ref=is_owner))
