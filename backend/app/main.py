@@ -3,6 +3,9 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import get_settings
 from app.modules.auth.router import router as auth_router
+from app.modules.discovery.router import router as discovery_router
+from app.modules.rides.router import router as rides_router
+from app.modules.vehicles.router import router as vehicles_router
 from app.modules.verification.router import router as verification_router
 
 
@@ -10,7 +13,7 @@ def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(
         title="RideConnect API",
-        version="0.2.0",
+        version="0.3.0",
         description=(
             "Student Ride Discovery & Sharing Platform (UPES & Dehradun) — "
             "Model A (EXISTING_CAB) & Model B (PERSONAL_VEHICLE)"
@@ -30,6 +33,9 @@ def create_app() -> FastAPI:
 
     app.include_router(auth_router, prefix=settings.API_V1_PREFIX)
     app.include_router(verification_router, prefix=settings.API_V1_PREFIX)
+    app.include_router(vehicles_router, prefix=settings.API_V1_PREFIX)
+    app.include_router(rides_router, prefix=settings.API_V1_PREFIX)
+    app.include_router(discovery_router, prefix=settings.API_V1_PREFIX)
     return app
 
 
