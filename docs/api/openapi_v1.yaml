@@ -1,0 +1,118 @@
+openapi: 3.1.0
+info:
+  title: RideConnect API
+  version: 1.1.0
+  description: >
+    Student Ride Discovery & Sharing Platform (UPES & Dehradun).
+    Supports Model A (EXISTING_CAB) and Model B (PERSONAL_VEHICLE).
+    Does not book new cabs or dispatch commercial drivers.
+servers:
+  - url: /api/v1
+    description: Version 1 API
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    EnvelopeMeta:
+      type: object
+      properties:
+        page: { type: integer }
+        page_size: { type: integer }
+        total: { type: integer }
+    ApiSuccess:
+      type: object
+      required: [success, message, data]
+      properties:
+        success: { type: boolean, enum: [true] }
+        message: { type: string }
+        data: {}
+        meta: { $ref: "#/components/schemas/EnvelopeMeta" }
+    ApiError:
+      type: object
+      required: [success, message, error]
+      properties:
+        success: { type: boolean, enum: [false] }
+        message: { type: string }
+        error:
+          type: object
+          required: [code, details]
+          properties:
+            code: { type: string }
+            details: { type: array, items: { type: object } }
+    RideCreateRequest:
+      type: object
+      required: [ride_type, pickup_label, pickup_lat, pickup_lng, destination_label, destination_lat, destination_lng, departure_at, total_seats, total_cost, suggested_contribution]
+      properties:
+        ride_type: { type: string, enum: [EXISTING_CAB, PERSONAL_VEHICLE] }
+        vehicle_id: { type: string, format: uuid, nullable: true }
+        pickup_label: { type: string }
+        pickup_lat: { type: number }
+        pickup_lng: { type: number }
+        destination_label: { type: string }
+        destination_lat: { type: number }
+        destination_lng: { type: number }
+        departure_at: { type: string, format: date-time }
+        total_seats: { type: integer, minimum: 1, maximum: 6 }
+        total_cost: { type: number, minimum: 0 }
+        suggested_contribution: { type: number, minimum: 0 }
+paths:
+  /health:
+    get:
+      summary: Service health check
+      responses:
+        "200":
+          description: Healthy
+  /auth/register:
+    post:
+      summary: Register a UPES student account
+      responses:
+        "201": { description: Registered }
+        "409": { description: Duplicate email or SAP ID }
+  /auth/login:
+    post:
+      summary: Password login returning JWT access and rotating refresh tokens
+      responses:
+        "200": { description: Authenticated }
+        "401": { description: Invalid credentials }
+  /rides:
+    post:
+      summary: Post an EXISTING_CAB or PERSONAL_VEHICLE journey
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RideCreateRequest" }
+      responses:
+        "201": { description: Ride created }
+  /discovery/search:
+    get:
+      summary: Search published rides by PostGIS proximity, time, seats, and preferences
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Matching rides list }
+  /join-requests/{id}/accept:
+    post:
+      summary: Atomically accept a join request and allocate seat(s)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+        - in: header
+          name: Idempotency-Key
+          required: false
+          schema: { type: string }
+      responses:
+        "200": { description: Accepted and participant created }
+        "409": { description: Seats unavailable or request not pending }
+  /safety/sos:
+    post:
+      summary: Trigger independent SOS emergency alert (zero AI dependency)
+      security: [{ BearerAuth: [] }]
+      responses:
+        "201": { description: SOS alert triggered }
