@@ -3,7 +3,9 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import get_settings
 from app.modules.auth.router import router as auth_router
+from app.modules.contributions.router import router as contributions_router
 from app.modules.discovery.router import router as discovery_router
+from app.modules.join_requests.router import router as join_requests_router
 from app.modules.rides.router import router as rides_router
 from app.modules.vehicles.router import router as vehicles_router
 from app.modules.verification.router import router as verification_router
@@ -44,6 +46,8 @@ def create_app() -> FastAPI:
     app.include_router(vehicles_router, prefix=settings.API_V1_PREFIX)
     app.include_router(rides_router, prefix=settings.API_V1_PREFIX)
     app.include_router(discovery_router, prefix=settings.API_V1_PREFIX)
+    app.include_router(join_requests_router, prefix=settings.API_V1_PREFIX)
+    app.include_router(contributions_router, prefix=settings.API_V1_PREFIX)
     return app
 
 
