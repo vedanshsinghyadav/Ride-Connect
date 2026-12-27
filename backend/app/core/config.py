@@ -1,14 +1,18 @@
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# The shared .env lives in the repository root, whichever folder a command is run from.
+_ROOT_ENV_FILE = Path(__file__).resolve().parents[3] / ".env"
 
 _DEV_JWT_DEFAULT = "dev_only_secret_change_in_production_min_32_bytes"
 _DEV_ENC_DEFAULT = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(env_file=(_ROOT_ENV_FILE, ".env"), env_file_encoding="utf-8", extra="ignore")
 
     APP_ENV: str = "development"
     APP_NAME: str = "RideConnect"
