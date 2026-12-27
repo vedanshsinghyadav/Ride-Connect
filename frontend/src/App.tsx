@@ -54,7 +54,6 @@ const App: React.FC = () => {
   const [rideFilter, setRideFilter] = useState<'ALL' | 'EXISTING_CAB' | 'PERSONAL_VEHICLE'>('ALL');
   const [postType, setPostType] = useState<'EXISTING_CAB' | 'PERSONAL_VEHICLE'>('EXISTING_CAB');
   const [toast, setToast] = useState<string | null>(null);
-  const [sosTriggered, setSosTriggered] = useState(false);
 
   const t = TEXT[lang];
 
@@ -285,24 +284,10 @@ const App: React.FC = () => {
           {tab === 'safety' && (
             <div className="rc-card" style={{ borderColor: 'var(--status-danger)' }}>
               <h2 style={{ marginTop: 0 }}>{t.sosTitle}</h2>
-              <p style={{ color: 'var(--text-secondary)' }}>
-                SOS operates independently of any AI/chatbot service. Live GPS sharing requires explicit consent and
-                automatically stops when a ride completes or is cancelled.
-              </p>
-              <button
-                className="rc-btn rc-btn-sos"
-                onClick={() => {
-                  setSosTriggered(true);
-                  notify('SOS Alert Ready: Notifies Trusted Contacts & Admin Safety Desk');
-                }}
-              >
+              <p>{t.sosUnavailable}</p>
+              <a className="rc-btn rc-btn-sos" href="tel:112">
                 {t.sosBtn}
-              </button>
-              {sosTriggered && (
-                <p style={{ color: 'var(--status-danger)', fontWeight: 600, marginTop: 12 }}>
-                  SOS Triggered (UI Demo) — Trusted Contacts & Admin Desk Alerted.
-                </p>
-              )}
+              </a>
             </div>
           )}
         </main>

@@ -48,6 +48,9 @@ body {
   display: grid;
   grid-template-columns: 240px 1fr;
   min-height: 100vh;
+  /* The theme is set on this element, so its colours must be applied here, not only on body. */
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
 }
 
 .rc-sidebar {
@@ -167,6 +170,11 @@ body {
 .rc-btn-sos {
   background: var(--status-danger);
   color: #ffffff;
+}
+
+a.rc-btn {
+  display: inline-block;
+  text-decoration: none;
 }
 
 .rc-input,
