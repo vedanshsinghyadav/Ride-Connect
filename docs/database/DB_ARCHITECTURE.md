@@ -1,5 +1,7 @@
 # RideConnect — Database Architecture Document (v1.1)
 
+> **Future design.** This document and the SQL files beside it describe a planned schema that is larger than the current one and uses different column types. The real schema is defined by `backend/app/models` and created by the migrations in `backend/alembic`.
+
 > **Project**: RideConnect — Student Ride Discovery & Sharing Platform (UPES & Dehradun Corridor)  
 > **Database Engine**: PostgreSQL 16 + PostGIS 3.4 (Relational + Geospatial) + Redis 7 (Ephemeral Cache / PubSub / OTP TTL)  
 > **Business Model Rule**: Strictly supports **Model A (`EXISTING_CAB`)** and **Model B (`PERSONAL_VEHICLE`)**. No cab booking, driver dispatch, taxi allocation, or commercial fleet tables exist.

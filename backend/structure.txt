@@ -1,15 +1,14 @@
 backend/
 ├─ app/
-│  ├─ __init__.py
 │  ├─ main.py
-│  ├─ models.py
-│  ├─ schemas.py
-│  ├─ dependencies.py
-│  └─ router/
-│     ├─ __init__.py
-│     ├─ auth.py
-│     └─ rides.py
+│  ├─ core/        settings, database, security, rate limiting
+│  ├─ models/      auth, ride, participation, communication
+│  └─ modules/     auth, verification, vehicles, rides, discovery,
+│                  join_requests, contributions, chat, notifications
 ├─ alembic/
-│  └─ env.py
+│  ├─ env.py
+│  └─ versions/
+├─ tests/
+├─ alembic.ini
 ├─ requirements.txt
 └─ pyproject.toml
