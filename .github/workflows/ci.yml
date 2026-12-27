@@ -40,6 +40,10 @@ jobs:
         run: |
           alembic upgrade head
           alembic check
+      - name: Ride rules hold on PostgreSQL
+        env:
+          TEST_DATABASE_URL: postgresql+psycopg://rideconnect_ci:ci_only_password@localhost:5432/rideconnect
+        run: pytest -q
 
   frontend-check:
     runs-on: ubuntu-latest

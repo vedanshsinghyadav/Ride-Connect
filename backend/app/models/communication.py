@@ -1,10 +1,14 @@
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
 from app.models.auth import new_uuid, utcnow
+
+if TYPE_CHECKING:
+    from app.models.auth import User
 
 
 class Conversation(Base):
@@ -41,6 +45,8 @@ class Message(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    sender: Mapped["User"] = relationship()
+
 
 class Notification(Base):
     __tablename__ = "notifications"
@@ -49,6 +55,7 @@ class Notification(Base):
     user_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    ride_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("rides.id", ondelete="CASCADE"), nullable=True)
     notif_type: Mapped[str] = mapped_column(String(50), nullable=False)
     title: Mapped[str] = mapped_column(String(150), nullable=False)
     body: Mapped[str] = mapped_column(Text, nullable=False)

@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from sqlalchemy import (
     Boolean,
@@ -17,6 +18,9 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
 from app.models.auth import new_uuid, utcnow
+
+if TYPE_CHECKING:
+    from app.models.auth import User
 
 
 class Vehicle(Base):
@@ -54,13 +58,14 @@ class Ride(Base):
     vehicle_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("vehicles.id", ondelete="RESTRICT"), nullable=True
     )
-    ride_type: Mapped[str] = mapped_column(String(20), nullable=False)  # EXISTING_CAB | PERSONAL_VEHICLE
+    ride_type: Mapped[str] = mapped_column(String(20), nullable=False)  # EXISTING_CAB | PERSONAL_VEHICLE | PLANNED_TRIP
     pickup_label: Mapped[str] = mapped_column(String(200), nullable=False)
     destination_label: Mapped[str] = mapped_column(String(200), nullable=False)
-    pickup_lat: Mapped[float] = mapped_column(Float, nullable=False)
-    pickup_lng: Mapped[float] = mapped_column(Float, nullable=False)
-    destination_lat: Mapped[float] = mapped_column(Float, nullable=False)
-    destination_lng: Mapped[float] = mapped_column(Float, nullable=False)
+    # Empty for a place that is known only by its name, such as a hometown.
+    pickup_lat: Mapped[float | None] = mapped_column(Float, nullable=True)
+    pickup_lng: Mapped[float | None] = mapped_column(Float, nullable=True)
+    destination_lat: Mapped[float | None] = mapped_column(Float, nullable=True)
+    destination_lng: Mapped[float | None] = mapped_column(Float, nullable=True)
     departure_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
     estimated_arrival_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     total_seats: Mapped[int] = mapped_column(SmallInteger, nullable=False)
@@ -74,6 +79,7 @@ class Ride(Base):
     )
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    owner: Mapped["User"] = relationship()
     external_booking: Mapped["ExternalBookingRef | None"] = relationship(
         back_populates="ride", uselist=False, cascade="all, delete-orphan"
     )

@@ -10,9 +10,9 @@ In development, and **not ready for real students**.
 
 | Part | Status |
 |---|---|
-| Backend API: accounts, rides, search, join requests, contributions, chat | Working, with known gaps |
+| Backend API: accounts, rides, search, join requests, contributions, chat, in-app notifications | Working, with known gaps |
 | Frontend | Design preview with sample rides; not connected to the backend yet |
-| Verification emails, ID upload, notifications | Not built |
+| Verification emails, ID upload, email or push notifications | Not built |
 | SOS alerts, trusted contacts, ratings, ride completion | Not built |
 | Android app, AI matching | Ideas only |
 
@@ -48,6 +48,18 @@ The API runs at <http://localhost:8000>, with interactive documentation at <http
 2. Start the database from the repository root: `docker compose up -d postgres`
 3. Run `alembic upgrade head` from `backend/`.
 
+### Kinds of ride
+
+| `ride_type` | Meaning |
+|---|---|
+| `PLANNED_TRIP` | Planning to share; nothing is booked yet |
+| `EXISTING_CAB` | The creator has booked a cab |
+| `PERSONAL_VEHICLE` | The creator is driving their own verified vehicle |
+
+Contributions split a trip's cost, so together they can never exceed it. A passenger can record a cash payment, and the creator confirms receiving it.
+
+Common places are listed in `backend/app/core/places.py`. Any other place, such as a hometown, can be given by name alone.
+
 ## Run the frontend
 
 ```powershell
@@ -68,6 +80,8 @@ From `backend/`, with the virtual environment active:
 ruff check app tests alembic
 pytest -q
 ```
+
+The tests use SQLite. To run them on PostgreSQL as GitHub also does, set `TEST_DATABASE_URL` first; each test uses a temporary schema that is removed afterwards.
 
 From `frontend/`:
 
@@ -93,7 +107,7 @@ A test fails if the models and migrations disagree.
 backend/
   app/core/       settings, database, security, rate limiting
   app/models/     database models
-  app/modules/    one folder per feature: auth, rides, discovery, chat, ...
+  app/modules/    one folder per feature: auth, rides, discovery, places, chat, ...
   alembic/        database migrations
   tests/
 frontend/src/     React + TypeScript design preview
