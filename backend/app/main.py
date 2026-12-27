@@ -8,6 +8,7 @@ from app.modules.contributions.router import router as contributions_router
 from app.modules.discovery.router import router as discovery_router
 from app.modules.join_requests.router import router as join_requests_router
 from app.modules.notifications.router import router as notifications_router
+from app.modules.places.router import router as places_router
 from app.modules.rides.router import router as rides_router
 from app.modules.vehicles.router import router as vehicles_router
 from app.modules.verification.router import router as verification_router
@@ -20,7 +21,7 @@ def create_app() -> FastAPI:
         version="0.3.0",
         description=(
             "Student Ride Discovery & Sharing Platform (UPES & Dehradun) — "
-            "Model A (EXISTING_CAB) & Model B (PERSONAL_VEHICLE)"
+            "EXISTING_CAB, PERSONAL_VEHICLE and PLANNED_TRIP"
         ),
     )
     app.add_middleware(
@@ -46,6 +47,7 @@ def create_app() -> FastAPI:
     app.include_router(auth_router, prefix=settings.API_V1_PREFIX)
     app.include_router(verification_router, prefix=settings.API_V1_PREFIX)
     app.include_router(vehicles_router, prefix=settings.API_V1_PREFIX)
+    app.include_router(places_router, prefix=settings.API_V1_PREFIX)
     app.include_router(rides_router, prefix=settings.API_V1_PREFIX)
     app.include_router(discovery_router, prefix=settings.API_V1_PREFIX)
     app.include_router(join_requests_router, prefix=settings.API_V1_PREFIX)

@@ -4,9 +4,10 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from jwt import PyJWTError
 from pydantic import BaseModel, Field
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, or_, select
+from sqlalchemy.orm import Session, joinedload
 
+from app.core.clock import iso
 from app.core.database import get_db
 from app.core.responses import ok_response
 from app.core.security import decode_token
@@ -15,26 +16,36 @@ from app.models.communication import Conversation, ConversationParticipant, Mess
 from app.models.participation import RideParticipant
 from app.models.ride import Ride
 from app.modules.auth.dependencies import get_current_user
+from app.modules.auth.profiles import public_profile
+from app.modules.rides.service import CHAT_PARTICIPANT, get_ride
 
 router = APIRouter(tags=["Chat & WebSockets"])
 
 
 class ConnectionManager:
     def __init__(self) -> None:
-        self._rooms: dict[str, list[WebSocket]] = defaultdict(list)
+        self._rooms: dict[str, list[tuple[str, WebSocket]]] = defaultdict(list)
 
-    async def connect(self, room: str, ws: WebSocket) -> None:
+    async def connect(self, room: str, user_id: str, ws: WebSocket) -> None:
         await ws.accept()
-        self._rooms[room].append(ws)
+        self._rooms[room].append((user_id, ws))
 
     def disconnect(self, room: str, ws: WebSocket) -> None:
-        if ws in self._rooms[room]:
-            self._rooms[room].remove(ws)
+        remaining = [entry for entry in self._rooms.get(room, []) if entry[1] is not ws]
+        if remaining:
+            self._rooms[room] = remaining
+        else:
+            self._rooms.pop(room, None)
 
-    async def broadcast(self, room: str, event: dict) -> None:
-        for ws in list(self._rooms[room]):
+    async def broadcast(self, room: str, event: dict, members: set[str]) -> None:
+        """Send to current members, and close the connection of anyone who no longer is one."""
+        for user_id, ws in list(self._rooms.get(room, [])):
             try:
-                await ws.send_json(event)
+                if user_id in members:
+                    await ws.send_json(event)
+                else:
+                    self.disconnect(room, ws)
+                    await ws.close(code=4003)
             except Exception:
                 self.disconnect(room, ws)
 
@@ -47,29 +58,40 @@ class SendMessageRequest(BaseModel):
     body: str = Field(min_length=1, max_length=1000)
 
 
-def _is_authorized_for_ride_chat(db: Session, ride: Ride, user_id: str) -> bool:
-    if ride.owner_id == user_id:
-        return True
-    participant = db.scalar(
-        select(RideParticipant).where(
-            RideParticipant.ride_id == ride.id,
-            RideParticipant.user_id == user_id,
-            RideParticipant.status.in_(["CONFIRMED", "BOARDED", "COMPLETED"]),
-        )
+def _ride_chat_members(db: Session, ride: Ride) -> set[str]:
+    passengers = select(RideParticipant.user_id).where(
+        RideParticipant.ride_id == ride.id, RideParticipant.status.in_(CHAT_PARTICIPANT)
     )
-    return participant is not None
+    return {ride.owner_id, *db.scalars(passengers)}
 
 
-def _ensure_conversation_member(db: Session, conversation_id: str, user_id: str) -> ConversationParticipant:
-    member = db.scalar(
-        select(ConversationParticipant).where(
-            ConversationParticipant.conversation_id == conversation_id,
-            ConversationParticipant.user_id == user_id,
-        )
-    )
-    if not member:
+def _conversation_members(db: Session, conversation_id: str) -> set[str]:
+    """Who may use a conversation now. A ride's chat follows its passengers, so leaving the ride ends access."""
+    conv = db.get(Conversation, conversation_id)
+    if conv and conv.ride_id:
+        ride = db.get(Ride, conv.ride_id)
+        return _ride_chat_members(db, ride) if ride else set()
+    members = select(ConversationParticipant.user_id).where(ConversationParticipant.conversation_id == conversation_id)
+    return set(db.scalars(members))
+
+
+def _require_member(db: Session, conversation_id: str, user_id: str) -> set[str]:
+    members = _conversation_members(db, conversation_id)
+    if user_id not in members:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not a participant in this conversation")
-    return member
+    return members
+
+
+def _serialize_message(msg: Message, viewer: User) -> dict:
+    return {
+        "id": msg.id,
+        "conversation_id": msg.conversation_id,
+        "sender_id": msg.sender_id,
+        "sender": public_profile(msg.sender, viewer),
+        "message_kind": msg.message_kind,
+        "body": msg.body,
+        "created_at": iso(msg.created_at),
+    }
 
 
 @router.post("/conversations/ride/{ride_id}")
@@ -78,10 +100,10 @@ def get_or_create_ride_conversation(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    ride = db.get(Ride, ride_id)
-    if not ride or ride.deleted_at is not None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
-    if not _is_authorized_for_ride_chat(db, ride, current_user.id):
+    # Locked so that two people opening the chat at once do not each create one.
+    ride = get_ride(db, ride_id, lock=True)
+    members = _ride_chat_members(db, ride)
+    if current_user.id not in members:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Confirmed ride participants only")
 
     conv = db.scalar(
@@ -92,27 +114,10 @@ def get_or_create_ride_conversation(
         db.add(conv)
         db.flush()
 
-    # Sync owner & confirmed participants into conversation_participants
-    confirmed_ids = {ride.owner_id}
-    parts = db.scalars(
-        select(RideParticipant).where(
-            RideParticipant.ride_id == ride_id,
-            RideParticipant.status.in_(["CONFIRMED", "BOARDED", "COMPLETED"]),
-        )
-    ).all()
-    for p in parts:
-        confirmed_ids.add(p.user_id)
-
-    for uid in confirmed_ids:
-        exists = db.scalar(
-            select(ConversationParticipant).where(
-                ConversationParticipant.conversation_id == conv.id,
-                ConversationParticipant.user_id == uid,
-            )
-        )
-        if not exists:
-            db.add(ConversationParticipant(conversation_id=conv.id, user_id=uid))
-
+    listed = set(
+        db.scalars(select(ConversationParticipant.user_id).where(ConversationParticipant.conversation_id == conv.id))
+    )
+    db.add_all(ConversationParticipant(conversation_id=conv.id, user_id=uid) for uid in members - listed)
     db.commit()
     db.refresh(conv)
     return ok_response("Ride conversation ready", data={"id": conv.id, "ride_id": conv.ride_id})
@@ -121,27 +126,30 @@ def get_or_create_ride_conversation(
 @router.get("/conversations/{conversation_id}/messages")
 def list_messages(
     conversation_id: str,
+    before: str | None = Query(default=None, description="A message id; returns the messages just before it"),
+    limit: int = Query(default=100, ge=1, le=100),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    _ensure_conversation_member(db, conversation_id, current_user.id)
+    """The newest messages, oldest first. Pass the first one's id as `before` to page back."""
+    _require_member(db, conversation_id, current_user.id)
+    stmt = select(Message).where(Message.conversation_id == conversation_id, Message.deleted_at.is_(None))
+    if before:
+        anchor = db.get(Message, before)
+        if not anchor or anchor.conversation_id != conversation_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
+        stmt = stmt.where(
+            or_(
+                Message.created_at < anchor.created_at,
+                and_(Message.created_at == anchor.created_at, Message.id < anchor.id),
+            )
+        )
     rows = db.scalars(
-        select(Message)
-        .where(Message.conversation_id == conversation_id, Message.deleted_at.is_(None))
-        .order_by(Message.created_at.asc())
-        .limit(100)
+        stmt.options(joinedload(Message.sender).joinedload(User.profile))
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .limit(limit)
     ).all()
-    data = [
-        {
-            "id": m.id,
-            "sender_id": m.sender_id,
-            "message_kind": m.message_kind,
-            "body": m.body,
-            "created_at": m.created_at.isoformat(),
-        }
-        for m in rows
-    ]
-    return ok_response("Messages retrieved", data=data)
+    return ok_response("Messages retrieved", data=[_serialize_message(m, current_user) for m in reversed(rows)])
 
 
 @router.post("/conversations/{conversation_id}/messages", status_code=status.HTTP_201_CREATED)
@@ -151,7 +159,7 @@ async def send_message(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    _ensure_conversation_member(db, conversation_id, current_user.id)
+    members = _require_member(db, conversation_id, current_user.id)
     msg = Message(
         conversation_id=conversation_id,
         sender_id=current_user.id,
@@ -162,19 +170,9 @@ async def send_message(
     db.commit()
     db.refresh(msg)
 
-    event_data = {
-        "event_type": "message.new",
-        "payload": {
-            "id": msg.id,
-            "conversation_id": conversation_id,
-            "sender_id": msg.sender_id,
-            "message_kind": msg.message_kind,
-            "body": msg.body,
-            "created_at": msg.created_at.isoformat(),
-        },
-    }
-    await ws_manager.broadcast(f"conv:{conversation_id}", event_data)
-    return ok_response("Message sent", data=event_data["payload"])
+    data = _serialize_message(msg, current_user)
+    await ws_manager.broadcast(f"conv:{conversation_id}", {"event_type": "message.new", "payload": data}, members)
+    return ok_response("Message sent", data=data)
 
 
 @router.websocket("/ws/conversations/{conversation_id}")
@@ -197,26 +195,32 @@ async def conversation_websocket(
         await ws.close(code=4001)
         return
 
-    member = db.scalar(
-        select(ConversationParticipant).where(
-            ConversationParticipant.conversation_id == conversation_id,
-            ConversationParticipant.user_id == user_id,
-        )
-    )
-    if not member:
+    allowed = user_id in _conversation_members(db, conversation_id)
+    # A chat stays open for hours. Give the database connection back instead of holding it all that time.
+    db.close()
+    if not allowed:
         await ws.close(code=4003)
         return
 
     room = f"conv:{conversation_id}"
-    await ws_manager.connect(room, ws)
-    await ws.send_json({"event_type": "connection.authenticated", "payload": {"conversation_id": conversation_id}})
+    await ws_manager.connect(room, user_id, ws)
     try:
+        await ws.send_json({"event_type": "connection.authenticated", "payload": {"conversation_id": conversation_id}})
         while True:
             incoming = await ws.receive_json()
             ev_type = incoming.get("event_type")
             if ev_type in ("typing.started", "typing.stopped"):
+                members = _conversation_members(db, conversation_id)
+                db.close()
+                if user_id not in members:
+                    await ws.close(code=4003)
+                    return
                 await ws_manager.broadcast(
-                    room, {"event_type": ev_type, "payload": {"conversation_id": conversation_id, "user_id": user_id}}
+                    room,
+                    {"event_type": ev_type, "payload": {"conversation_id": conversation_id, "user_id": user_id}},
+                    members,
                 )
     except WebSocketDisconnect:
+        pass
+    finally:
         ws_manager.disconnect(room, ws)

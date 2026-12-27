@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.clock import iso
 from app.core.database import get_db
 from app.core.responses import ok_response
 from app.models.auth import User
@@ -24,11 +25,12 @@ def list_notifications(
     data = [
         {
             "id": n.id,
+            "ride_id": n.ride_id,
             "notif_type": n.notif_type,
             "title": n.title,
             "body": n.body,
             "is_read": n.is_read,
-            "created_at": n.created_at.isoformat(),
+            "created_at": iso(n.created_at),
         }
         for n in rows
     ]

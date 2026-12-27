@@ -1,55 +1,40 @@
-import math
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 
+from app.core.clock import as_utc, indian_day
 from app.core.database import get_db
 from app.core.responses import ok_response
 from app.models.auth import User
 from app.models.ride import Ride
 from app.modules.auth.dependencies import get_current_user
-from app.modules.rides.router import _serialize_ride
+from app.modules.discovery.matching import Wanted, match_route, wanted
+from app.modules.rides.schemas import RideType
+from app.modules.rides.service import serialize_ride
 
 router = APIRouter(prefix="/discovery", tags=["Discovery & Matching"])
 
 
-def haversine_meters(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
-    r = 6_371_000.0
-    phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    dphi = math.radians(lat2 - lat1)
-    dlambda = math.radians(lng2 - lng1)
-    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
-    return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+def _proximity(end: Wanted | None, distance: float) -> float:
+    return max(0.0, 1.0 - distance / end.radius_m) if end else 1.0
 
 
 def _score_ride(
     ride: Ride,
-    pickup_lat: float,
-    pickup_lng: float,
-    dest_lat: float,
-    dest_lng: float,
-    radius_m: int,
+    pickup: Wanted | None,
+    destination: Wanted | None,
+    pickup_dist: float,
+    dest_dist: float,
     target_time: datetime | None,
     max_contribution: float | None,
-) -> tuple[float, dict[str, float], list[str], float, float]:
-    pickup_dist = haversine_meters(pickup_lat, pickup_lng, ride.pickup_lat, ride.pickup_lng)
-    # Also check intermediate stops for closer pickup/drop overlap
-    for stop in ride.stops:
-        pickup_dist = min(pickup_dist, haversine_meters(pickup_lat, pickup_lng, stop.stop_lat, stop.stop_lng))
-
-    dest_dist = haversine_meters(dest_lat, dest_lng, ride.destination_lat, ride.destination_lng)
-    for stop in ride.stops:
-        dest_dist = min(dest_dist, haversine_meters(dest_lat, dest_lng, stop.stop_lat, stop.stop_lng))
-
-    pickup_score = max(0.0, 1.0 - (pickup_dist / max(radius_m, 1)))
-    dest_score = max(0.0, 1.0 - (dest_dist / max(radius_m, 1)))
+) -> tuple[float, dict[str, float], list[str]]:
+    pickup_score = _proximity(pickup, pickup_dist)
+    dest_score = _proximity(destination, dest_dist)
 
     if target_time is not None:
-        dep = ride.departure_at if ride.departure_at.tzinfo else ride.departure_at.replace(tzinfo=UTC)
-        tgt = target_time if target_time.tzinfo else target_time.replace(tzinfo=UTC)
-        delta_min = abs((dep - tgt).total_seconds()) / 60.0
+        delta_min = abs((as_utc(ride.departure_at) - as_utc(target_time)).total_seconds()) / 60.0
         time_score = max(0.0, 1.0 - (delta_min / 120.0))
     else:
         time_score = 0.8
@@ -62,11 +47,11 @@ def _score_ride(
 
     weighted = round(0.35 * pickup_score + 0.35 * dest_score + 0.20 * time_score + 0.10 * contrib_score, 4)
 
-    explanations = [
-        f"Pickup within {int(round(pickup_dist))}m",
-        f"Destination within {int(round(dest_dist))}m",
-        f"{ride.available_seats} seat(s) available",
-    ]
+    explanations = [f"{ride.available_seats} seat(s) available"]
+    if destination:
+        explanations.insert(0, f"Destination within {round(dest_dist)}m")
+    if pickup:
+        explanations.insert(0, f"Pickup within {round(pickup_dist)}m")
     if ride.stops:
         explanations.append(f"Matches route with {len(ride.stops)} intermediate stop(s)")
 
@@ -76,18 +61,28 @@ def _score_ride(
         "time_compatibility": round(time_score, 3),
         "contribution_fit": round(contrib_score, 3),
     }
-    return weighted, breakdown, explanations, round(pickup_dist, 1), round(dest_dist, 1)
+    return weighted, breakdown, explanations
+
+
+def _require_pair(name: str, lat: float | None, lng: float | None) -> None:
+    if (lat is None) != (lng is None):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"Give both {name}_lat and {name}_lng, or neither"
+        )
 
 
 @router.get("/search")
 def search_rides(
-    pickup_lat: float = Query(..., ge=-90, le=90),
-    pickup_lng: float = Query(..., ge=-180, le=180),
-    dest_lat: float = Query(..., ge=-90, le=90),
-    dest_lng: float = Query(..., ge=-180, le=180),
-    radius_m: int = Query(default=5000, ge=200, le=50000),
+    pickup: str | None = Query(default=None, max_length=255, description="Place name, such as 'UPES Bidholi'"),
+    destination: str | None = Query(default=None, max_length=255, description="Place name, such as 'Delhi'"),
+    travel_date: date | None = Query(default=None, description="Day of departure in India"),
+    pickup_lat: float | None = Query(default=None, ge=-90, le=90),
+    pickup_lng: float | None = Query(default=None, ge=-180, le=180),
+    dest_lat: float | None = Query(default=None, ge=-90, le=90),
+    dest_lng: float | None = Query(default=None, ge=-180, le=180),
+    radius_m: int | None = Query(default=None, ge=200, le=50000),
     min_seats: int = Query(default=1, ge=1, le=6),
-    ride_type: str | None = Query(default=None),
+    ride_type: RideType | None = Query(default=None),
     female_only: bool | None = Query(default=None),
     max_contribution: float | None = Query(default=None, ge=0),
     target_departure: datetime | None = Query(default=None),
@@ -96,12 +91,30 @@ def search_rides(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    stmt = select(Ride).where(
-        Ride.deleted_at.is_(None),
-        Ride.ride_status == "PUBLISHED",
-        Ride.available_seats >= min_seats,
+    _require_pair("pickup", pickup_lat, pickup_lng)
+    _require_pair("dest", dest_lat, dest_lng)
+    start_point = wanted(pickup, pickup_lat, pickup_lng, radius_m)
+    end_point = wanted(destination, dest_lat, dest_lng, radius_m)
+
+    stmt = (
+        select(Ride)
+        .where(
+            Ride.deleted_at.is_(None),
+            Ride.ride_status == "PUBLISHED",
+            Ride.available_seats >= min_seats,
+            Ride.departure_at > datetime.now(UTC),
+        )
+        .options(
+            joinedload(Ride.owner).joinedload(User.profile),
+            joinedload(Ride.preferences),
+            joinedload(Ride.external_booking),
+            selectinload(Ride.stops),
+        )
     )
-    if ride_type in ("EXISTING_CAB", "PERSONAL_VEHICLE"):
+    if travel_date:
+        day_start, day_end = indian_day(travel_date)
+        stmt = stmt.where(Ride.departure_at >= day_start, Ride.departure_at < day_end)
+    if ride_type:
         stmt = stmt.where(Ride.ride_type == ride_type)
     if max_contribution is not None:
         stmt = stmt.where(Ride.suggested_contribution <= max_contribution)
@@ -121,21 +134,24 @@ def search_rides(
             if prefs.verified_students_only and not current_user.is_verified_student:
                 continue
 
-        score, breakdown, explanations, p_dist, d_dist = _score_ride(
-            ride, pickup_lat, pickup_lng, dest_lat, dest_lng, radius_m, target_departure, max_contribution
-        )
-        if p_dist > radius_m or d_dist > radius_m:
+        distances = match_route(ride, start_point, end_point)
+        if distances is None:
             continue
+        p_dist, d_dist = distances
+        score, breakdown, explanations = _score_ride(
+            ride, start_point, end_point, p_dist, d_dist, target_departure, max_contribution
+        )
 
-        item = _serialize_ride(ride, include_private_cab_ref=False)
+        item = serialize_ride(ride, current_user)
         item["match_score"] = score
         item["score_breakdown"] = breakdown
         item["explanation"] = explanations
-        item["pickup_distance_m"] = p_dist
-        item["destination_distance_m"] = d_dist
+        item["pickup_distance_m"] = round(p_dist, 1)
+        item["destination_distance_m"] = round(d_dist, 1)
         results.append(item)
 
-    results.sort(key=lambda x: x["match_score"], reverse=True)
+    # Best match first; between equal matches, the one leaving soonest.
+    results.sort(key=lambda x: (-x["match_score"], x["departure_at"]))
     total = len(results)
     start = (page - 1) * page_size
     paged = results[start : start + page_size]

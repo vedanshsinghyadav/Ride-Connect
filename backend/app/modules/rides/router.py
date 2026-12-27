@@ -1,62 +1,41 @@
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from app.core.clock import as_utc, in_words
 from app.core.database import get_db
 from app.core.responses import ok_response
 from app.core.security import encrypt_sensitive
 from app.models.auth import User
+from app.models.participation import FareContribution, JoinRequest, RideParticipant
 from app.models.ride import ExternalBookingRef, Ride, RidePreference, RideStop, Vehicle
 from app.modules.auth.dependencies import get_current_user, require_verified_student
+from app.modules.contributions.service import fits_trip_cost
+from app.modules.notifications.service import notify, route
 from app.modules.rides.schemas import RideCreateRequest, RideUpdateRequest
+from app.modules.rides.service import (
+    ACTIVE_PARTICIPANT,
+    covers_every_seat,
+    get_ride,
+    require_not_departed,
+    require_owner,
+    serialize_ride,
+)
 
 router = APIRouter(prefix="/rides", tags=["Rides"])
 
 
-def _serialize_ride(ride: Ride, include_private_cab_ref: bool = False) -> dict:
-    payload = {
-        "id": ride.id,
-        "owner_id": ride.owner_id,
-        "ride_type": ride.ride_type,
-        "ride_status": ride.ride_status,
-        "pickup_label": ride.pickup_label,
-        "pickup_lat": ride.pickup_lat,
-        "pickup_lng": ride.pickup_lng,
-        "destination_label": ride.destination_label,
-        "destination_lat": ride.destination_lat,
-        "destination_lng": ride.destination_lng,
-        "departure_at": ride.departure_at.isoformat(),
-        "total_seats": ride.total_seats,
-        "available_seats": ride.available_seats,
-        "total_cost": float(ride.total_cost),
-        "suggested_contribution": float(ride.suggested_contribution),
-        "stops": [
-            {
-                "stop_order": s.stop_order,
-                "stop_label": s.stop_label,
-                "stop_lat": s.stop_lat,
-                "stop_lng": s.stop_lng,
-            }
-            for s in ride.stops
-        ],
-        "preferences": {
-            "female_only": ride.preferences.female_only if ride.preferences else False,
-            "verified_students_only": ride.preferences.verified_students_only if ride.preferences else True,
-            "max_detour_meters": ride.preferences.max_detour_meters if ride.preferences else 1500,
-            "instructions": ride.preferences.instructions if ride.preferences else None,
-        },
-    }
-    if ride.ride_type == "EXISTING_CAB" and ride.external_booking:
-        cab_data: dict = {
-            "cab_provider": ride.external_booking.cab_provider,
-            "extra_passengers_permitted": ride.external_booking.extra_passengers_permitted,
-        }
-        if include_private_cab_ref:
-            cab_data["has_private_booking_ref"] = ride.external_booking.booking_ref_encrypted is not None
-        payload["external_cab"] = cab_data
-    return payload
+def _passenger_ids(db: Session, ride: Ride) -> list[str]:
+    return list(
+        db.scalars(
+            select(RideParticipant.user_id).where(
+                RideParticipant.ride_id == ride.id, RideParticipant.status.in_(ACTIVE_PARTICIPANT)
+            )
+        )
+    )
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -65,7 +44,7 @@ def create_ride(
     current_user: User = Depends(require_verified_student),
     db: Session = Depends(get_db),
 ):
-    dep_aware = payload.departure_at if payload.departure_at.tzinfo else payload.departure_at.replace(tzinfo=UTC)
+    dep_aware = as_utc(payload.departure_at)
     if dep_aware <= datetime.now(UTC):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="departure_at must be in the future"
@@ -94,7 +73,7 @@ def create_ride(
         destination_lat=payload.destination_lat,
         destination_lng=payload.destination_lng,
         departure_at=dep_aware,
-        estimated_arrival_at=payload.estimated_arrival_at,
+        estimated_arrival_at=as_utc(payload.estimated_arrival_at) if payload.estimated_arrival_at else None,
         total_seats=payload.total_seats,
         available_seats=payload.total_seats,
         total_cost=payload.total_cost,
@@ -143,7 +122,7 @@ def create_ride(
     )
     db.commit()
     db.refresh(ride)
-    return ok_response("Ride created successfully", data=_serialize_ride(ride, include_private_cab_ref=True))
+    return ok_response("Ride created successfully", data=serialize_ride(ride, current_user))
 
 
 @router.post("/{ride_id}/publish")
@@ -152,17 +131,15 @@ def publish_ride(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    ride = db.get(Ride, ride_id)
-    if not ride or ride.deleted_at is not None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
-    if ride.owner_id != current_user.id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only ride owner can publish")
+    ride = get_ride(db, ride_id, lock=True)
+    require_owner(ride, current_user, "publish")
     if ride.ride_status != "DRAFT":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only DRAFT rides can be published")
+    require_not_departed(ride)
     ride.ride_status = "PUBLISHED"
     db.commit()
     db.refresh(ride)
-    return ok_response("Ride published", data=_serialize_ride(ride, include_private_cab_ref=True))
+    return ok_response("Ride published", data=serialize_ride(ride, current_user))
 
 
 @router.patch("/{ride_id}")
@@ -172,36 +149,48 @@ def update_ride(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    ride = db.get(Ride, ride_id)
-    if not ride or ride.deleted_at is not None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
-    if ride.owner_id != current_user.id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only ride owner can edit")
+    ride = get_ride(db, ride_id, lock=True)
+    require_owner(ride, current_user, "edit")
     if ride.ride_status not in ("DRAFT", "PUBLISHED"):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Cannot edit ride in current status")
 
     if payload.departure_at is not None:
-        dep_aware = payload.departure_at if payload.departure_at.tzinfo else payload.departure_at.replace(tzinfo=UTC)
+        dep_aware = as_utc(payload.departure_at)
         if dep_aware <= datetime.now(UTC):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="departure_at must be in the future"
             )
+        if dep_aware != as_utc(ride.departure_at):
+            for user_id in _passenger_ids(db, ride):
+                notify(
+                    db,
+                    user_id,
+                    "RIDE_TIME_CHANGED",
+                    "Departure time changed",
+                    f"{route(ride)} now leaves on {in_words(dep_aware)}.",
+                    ride,
+                )
         ride.departure_at = dep_aware
     if payload.total_cost is not None:
         ride.total_cost = payload.total_cost
     if payload.suggested_contribution is not None:
         ride.suggested_contribution = payload.suggested_contribution
-    if float(ride.total_cost) > 0 and float(ride.suggested_contribution) > float(ride.total_cost):
+    if not covers_every_seat(ride.total_cost, ride.suggested_contribution, ride.total_seats):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="suggested_contribution cannot exceed total_cost",
+            detail="suggested_contribution for every seat cannot exceed total_cost",
+        )
+    if not fits_trip_cost(db, ride, Decimal(0)):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="total_cost cannot be lower than the contributions passengers already have",
         )
     if payload.instructions is not None and ride.preferences:
         ride.preferences.instructions = payload.instructions
 
     db.commit()
     db.refresh(ride)
-    return ok_response("Ride updated", data=_serialize_ride(ride, include_private_cab_ref=True))
+    return ok_response("Ride updated", data=serialize_ride(ride, current_user))
 
 
 @router.post("/{ride_id}/cancel")
@@ -210,13 +199,34 @@ def cancel_ride(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    ride = db.get(Ride, ride_id)
-    if not ride or ride.deleted_at is not None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
-    if ride.owner_id != current_user.id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only ride owner can cancel")
+    ride = get_ride(db, ride_id, lock=True)
+    require_owner(ride, current_user, "cancel")
     if ride.ride_status in ("COMPLETED", "CANCELLED", "EXPIRED"):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Ride already finalized")
+
+    open_requests = db.scalars(
+        select(JoinRequest).where(JoinRequest.ride_id == ride.id, JoinRequest.status.in_(["PENDING", "ACCEPTED"]))
+    ).all()
+    for req in open_requests:
+        req.status = "CANCELLED"
+        notify(
+            db,
+            req.requester_id,
+            "RIDE_CANCELLED",
+            "Ride cancelled",
+            f"{route(ride)} on {in_words(ride.departure_at)} was cancelled by its creator.",
+            ride,
+        )
+    db.execute(
+        update(RideParticipant)
+        .where(RideParticipant.ride_id == ride.id, RideParticipant.status.in_(ACTIVE_PARTICIPANT))
+        .values(status="RIDE_CANCELLED")
+    )
+    db.execute(
+        update(FareContribution)
+        .where(FareContribution.ride_id == ride.id, FareContribution.status != "SETTLED")
+        .values(status="CANCELLED")
+    )
     ride.ride_status = "CANCELLED"
     db.commit()
     return ok_response("Ride cancelled", data={"id": ride.id, "ride_status": ride.ride_status})
@@ -229,7 +239,7 @@ def list_my_rides(current_user: User = Depends(get_current_user), db: Session = 
         .where(Ride.owner_id == current_user.id, Ride.deleted_at.is_(None))
         .order_by(Ride.departure_at.desc())
     ).all()
-    return ok_response("My rides retrieved", data=[_serialize_ride(r, include_private_cab_ref=True) for r in rows])
+    return ok_response("My rides retrieved", data=[serialize_ride(r, current_user) for r in rows])
 
 
 @router.get("/{ride_id}")
@@ -238,9 +248,7 @@ def get_ride_details(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    ride = db.get(Ride, ride_id)
-    if not ride or ride.deleted_at is not None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
+    ride = get_ride(db, ride_id)
     is_owner = ride.owner_id == current_user.id
     if ride.ride_status == "DRAFT" and not is_owner:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
@@ -252,4 +260,4 @@ def get_ride_details(
             )
         if ride.preferences.verified_students_only and not current_user.is_verified_student:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Verified student status required")
-    return ok_response("Ride retrieved", data=_serialize_ride(ride, include_private_cab_ref=is_owner))
+    return ok_response("Ride retrieved", data=serialize_ride(ride, current_user))

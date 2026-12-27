@@ -3,7 +3,7 @@ backend/
 │  ├─ main.py
 │  ├─ core/        settings, database, security, rate limiting
 │  ├─ models/      auth, ride, participation, communication
-│  └─ modules/     auth, verification, vehicles, rides, discovery,
+│  └─ modules/     auth, verification, vehicles, rides, discovery, places,
 │                  join_requests, contributions, chat, notifications
 ├─ alembic/
 │  ├─ env.py

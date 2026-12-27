@@ -1,24 +1,39 @@
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Numeric,
     SmallInteger,
     String,
-    UniqueConstraint,
+    text,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
 from app.models.auth import new_uuid, utcnow
 
+if TYPE_CHECKING:
+    from app.models.auth import User
+    from app.models.ride import Ride
+
+
+def _one_active(name: str, person: str, condition: str) -> Index:
+    """At most one active row per ride and person, while keeping earlier, closed rows as history."""
+    where = text(condition)
+    return Index(name, "ride_id", person, unique=True, sqlite_where=where, postgresql_where=where)
+
 
 class JoinRequest(Base):
     __tablename__ = "join_requests"
-    __table_args__ = (CheckConstraint("seats_requested >= 1 AND seats_requested <= 4", name="chk_seats_req"),)
+    __table_args__ = (
+        CheckConstraint("seats_requested >= 1 AND seats_requested <= 4", name="chk_seats_req"),
+        _one_active("uq_join_request_active", "requester_id", "status IN ('PENDING', 'ACCEPTED')"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     ride_id: Mapped[str] = mapped_column(
@@ -37,10 +52,13 @@ class JoinRequest(Base):
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
     )
 
+    ride: Mapped["Ride"] = relationship()
+    requester: Mapped["User"] = relationship()
+
 
 class RideParticipant(Base):
     __tablename__ = "ride_participants"
-    __table_args__ = (UniqueConstraint("ride_id", "user_id", name="uq_ride_participant"),)
+    __table_args__ = (_one_active("uq_ride_participant_active", "user_id", "status <> 'CANCELLED'"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     participation_code: Mapped[str] = mapped_column(String(24), unique=True, nullable=False)
@@ -54,8 +72,11 @@ class RideParticipant(Base):
         String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     seats_allocated: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    # CANCELLED: the passenger left. RIDE_CANCELLED: the creator called the whole ride off.
     status: Mapped[str] = mapped_column(String(20), default="CONFIRMED", nullable=False)
     confirmed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    user: Mapped["User"] = relationship()
 
 
 class FareContribution(Base):

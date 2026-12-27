@@ -1,29 +1,56 @@
 import secrets
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, joinedload, selectinload
 
+from app.core.clock import iso
 from app.core.database import get_db
 from app.core.responses import ok_response
 from app.models.auth import User
 from app.models.participation import ContributionAgreement, FareContribution, JoinRequest, RideParticipant
 from app.models.ride import Ride
 from app.modules.auth.dependencies import get_current_user, require_verified_student
+from app.modules.auth.profiles import public_profile
+from app.modules.contributions.service import fits_trip_cost
+from app.modules.notifications.service import notify, route
+from app.modules.rides.schemas import Money
+from app.modules.rides.service import ACTIVE_PARTICIPANT, get_ride, require_not_departed, require_owner
 
 router = APIRouter(tags=["Join Requests & Participants"])
 
 
 class JoinRequestCreate(BaseModel):
     seats_requested: int = Field(default=1, ge=1, le=4)
-    proposed_contribution: float | None = Field(default=None, ge=0)
+    proposed_contribution: Money | None = None
     pickup_note: str | None = Field(default=None, max_length=255)
 
 
 def _generate_participation_code() -> str:
     return f"RC-{secrets.token_hex(4).upper()}"
+
+
+def _lock_request(db: Session, request_id: str) -> tuple[JoinRequest, Ride]:
+    """Lock a request and its ride, ride first (see get_ride)."""
+    req = db.get(JoinRequest, request_id)
+    if not req:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Join request not found")
+    ride = get_ride(db, req.ride_id, lock=True)
+    db.refresh(req, with_for_update=True)
+    return req, ride
+
+
+def _require_pending(req: JoinRequest) -> None:
+    if req.status != "PENDING":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Join request is not pending")
+
+
+def _name(user: User) -> str:
+    return user.profile.full_name if user.profile else "A student"
 
 
 @router.post("/rides/{ride_id}/join-requests", status_code=status.HTTP_201_CREATED)
@@ -33,8 +60,8 @@ def send_join_request(
     current_user: User = Depends(require_verified_student),
     db: Session = Depends(get_db),
 ):
-    ride = db.get(Ride, ride_id)
-    if not ride or ride.deleted_at is not None or ride.ride_status != "PUBLISHED":
+    ride = get_ride(db, ride_id, lock=True)
+    if ride.ride_status != "PUBLISHED":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Published ride not found")
     if ride.owner_id == current_user.id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Ride owner cannot request own ride")
@@ -46,18 +73,14 @@ def send_join_request(
                 status_code=status.HTTP_403_FORBIDDEN, detail="Ride restricted by female-only preference"
             )
 
+    require_not_departed(ride)
     if ride.available_seats < payload.seats_requested:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="SEATS_UNAVAILABLE")
-
-    existing_active = db.scalar(
-        select(JoinRequest).where(
-            JoinRequest.ride_id == ride_id,
-            JoinRequest.requester_id == current_user.id,
-            JoinRequest.status.in_(["PENDING", "ACCEPTED"]),
+    if payload.proposed_contribution is not None and payload.proposed_contribution > ride.total_cost:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="proposed_contribution cannot exceed the ride's total cost",
         )
-    )
-    if existing_active:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Active join request already exists")
 
     req = JoinRequest(
         ride_id=ride_id,
@@ -68,8 +91,22 @@ def send_join_request(
         status="PENDING",
     )
     db.add(req)
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        # The uq_join_request_active index allows one open request per student and ride.
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Active join request already exists") from exc
+    seats = f"{req.seats_requested} seat" + ("s" if req.seats_requested > 1 else "")
+    notify(
+        db,
+        ride.owner_id,
+        "JOIN_REQUESTED",
+        "New join request",
+        f"{_name(current_user)} asked for {seats} on {route(ride)}.",
+        ride,
+    )
     db.commit()
-    db.refresh(req)
     return ok_response(
         "Join request sent",
         data={
@@ -83,10 +120,32 @@ def send_join_request(
 
 @router.get("/join-requests/mine")
 def list_my_join_requests(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    rows = db.scalars(
-        select(JoinRequest).where(JoinRequest.requester_id == current_user.id).order_by(JoinRequest.created_at.desc())
+    rows = db.execute(
+        select(JoinRequest, RideParticipant.participation_code, FareContribution.id)
+        .outerjoin(RideParticipant, RideParticipant.join_request_id == JoinRequest.id)
+        .outerjoin(FareContribution, FareContribution.participant_id == RideParticipant.id)
+        .where(JoinRequest.requester_id == current_user.id)
+        .options(joinedload(JoinRequest.ride).joinedload(Ride.owner).joinedload(User.profile))
+        .order_by(JoinRequest.created_at.desc())
     ).all()
-    data = [{"id": r.id, "ride_id": r.ride_id, "seats_requested": r.seats_requested, "status": r.status} for r in rows]
+    data = [
+        {
+            "id": req.id,
+            "ride_id": req.ride_id,
+            "seats_requested": req.seats_requested,
+            "status": req.status,
+            "participation_code": code,
+            "contribution_id": contribution_id,
+            "ride": {
+                "ride_status": req.ride.ride_status,
+                "pickup_label": req.ride.pickup_label,
+                "destination_label": req.ride.destination_label,
+                "departure_at": iso(req.ride.departure_at),
+                "creator": public_profile(req.ride.owner, current_user),
+            },
+        }
+        for req, code, contribution_id in rows
+    ]
     return ok_response("Join requests retrieved", data=data)
 
 
@@ -96,21 +155,24 @@ def list_ride_join_requests(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    ride = db.get(Ride, ride_id)
-    if not ride or ride.deleted_at is not None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
-    if ride.owner_id != current_user.id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only ride owner can view incoming requests")
+    ride = get_ride(db, ride_id)
+    require_owner(ride, current_user, "view incoming requests")
     rows = db.scalars(
-        select(JoinRequest).where(JoinRequest.ride_id == ride_id).order_by(JoinRequest.created_at.asc())
+        select(JoinRequest)
+        .where(JoinRequest.ride_id == ride_id)
+        .options(selectinload(JoinRequest.requester).joinedload(User.profile))
+        .order_by(JoinRequest.created_at.asc())
     ).all()
     data = [
         {
             "id": r.id,
             "requester_id": r.requester_id,
+            "requester": public_profile(r.requester, current_user),
             "seats_requested": r.seats_requested,
             "proposed_contribution": float(r.proposed_contribution) if r.proposed_contribution is not None else None,
+            "pickup_note": r.pickup_note,
             "status": r.status,
+            "created_at": iso(r.created_at),
         }
         for r in rows
     ]
@@ -123,21 +185,24 @@ def accept_join_request(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    req = db.execute(select(JoinRequest).where(JoinRequest.id == request_id).with_for_update()).scalar_one_or_none()
-    if not req:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Join request not found")
-
-    ride = db.execute(select(Ride).where(Ride.id == req.ride_id).with_for_update()).scalar_one_or_none()
-    if not ride or ride.deleted_at is not None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
-    if ride.owner_id != current_user.id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only ride owner can accept requests")
+    req, ride = _lock_request(db, request_id)
+    require_owner(ride, current_user, "accept requests")
     if ride.ride_status != "PUBLISHED":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Ride is not open for acceptance")
-    if req.status != "PENDING":
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Join request is not pending")
+    _require_pending(req)
+    require_not_departed(ride)
     if ride.available_seats < req.seats_requested:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="SEATS_UNAVAILABLE")
+
+    initial_amount: Decimal = (
+        req.proposed_contribution
+        if req.proposed_contribution is not None
+        else ride.suggested_contribution * req.seats_requested
+    )
+    if not fits_trip_cost(db, ride, initial_amount):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Contributions would exceed the ride's total cost"
+        )
 
     ride.available_seats -= req.seats_requested
     if ride.available_seats == 0:
@@ -156,11 +221,6 @@ def accept_join_request(
     db.add(participant)
     db.flush()
 
-    initial_amount = (
-        float(req.proposed_contribution)
-        if req.proposed_contribution is not None
-        else float(ride.suggested_contribution) * req.seats_requested
-    )
     contrib = FareContribution(
         ride_id=ride.id,
         participant_id=participant.id,
@@ -178,6 +238,14 @@ def accept_join_request(
             accepted_by_owner=True,
             accepted_by_passenger=False,
         )
+    )
+    notify(
+        db,
+        req.requester_id,
+        "JOIN_ACCEPTED",
+        "Request accepted",
+        f"You have a place on {route(ride)}. Please confirm your contribution.",
+        ride,
     )
     db.commit()
     return ok_response(
@@ -199,16 +267,19 @@ def reject_join_request(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    req = db.get(JoinRequest, request_id)
-    if not req:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Join request not found")
-    ride = db.get(Ride, req.ride_id)
-    if not ride or ride.owner_id != current_user.id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only ride owner can reject requests")
-    if req.status != "PENDING":
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Join request is not pending")
+    req, ride = _lock_request(db, request_id)
+    require_owner(ride, current_user, "reject requests")
+    _require_pending(req)
     req.status = "REJECTED"
     req.responded_at = datetime.now(UTC)
+    notify(
+        db,
+        req.requester_id,
+        "JOIN_REJECTED",
+        "Request declined",
+        f"Your request for {route(ride)} was declined.",
+        ride,
+    )
     db.commit()
     return ok_response("Join request rejected", data={"id": req.id, "status": req.status})
 
@@ -219,14 +290,19 @@ def withdraw_join_request(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    req = db.get(JoinRequest, request_id)
-    if not req:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Join request not found")
+    req, ride = _lock_request(db, request_id)
     if req.requester_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only requester can withdraw")
-    if req.status != "PENDING":
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only PENDING request can be withdrawn")
+    _require_pending(req)
     req.status = "WITHDRAWN"
+    notify(
+        db,
+        ride.owner_id,
+        "JOIN_WITHDRAWN",
+        "Request withdrawn",
+        f"{_name(current_user)} withdrew their request for {route(ride)}.",
+        ride,
+    )
     db.commit()
     return ok_response("Join request withdrawn", data={"id": req.id, "status": req.status})
 
@@ -237,10 +313,7 @@ def leave_ride(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    ride = db.execute(select(Ride).where(Ride.id == ride_id).with_for_update()).scalar_one_or_none()
-    if not ride or ride.deleted_at is not None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
-
+    ride = get_ride(db, ride_id, lock=True)
     participant = db.scalar(
         select(RideParticipant).where(
             RideParticipant.ride_id == ride_id,
@@ -250,14 +323,26 @@ def leave_ride(
     )
     if not participant:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Confirmed participation not found")
+    require_not_departed(ride)
 
     participant.status = "CANCELLED"
     req = db.get(JoinRequest, participant.join_request_id)
     if req:
         req.status = "CANCELLED"
+    contrib = db.scalar(select(FareContribution).where(FareContribution.participant_id == participant.id))
+    if contrib and contrib.status != "SETTLED":
+        contrib.status = "CANCELLED"
     ride.available_seats += participant.seats_allocated
     if ride.ride_status == "FULL" and ride.available_seats > 0:
         ride.ride_status = "PUBLISHED"
+    notify(
+        db,
+        ride.owner_id,
+        "PASSENGER_LEFT",
+        "A passenger left",
+        f"{_name(current_user)} left {route(ride)}. Their place is open again.",
+        ride,
+    )
     db.commit()
     return ok_response(
         "Left ride and released seat(s)",
@@ -271,31 +356,21 @@ def list_ride_participants(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    ride = db.get(Ride, ride_id)
-    if not ride or ride.deleted_at is not None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
-
-    is_confirmed_participant = db.scalar(
-        select(RideParticipant).where(
-            RideParticipant.ride_id == ride_id,
-            RideParticipant.user_id == current_user.id,
-            RideParticipant.status.in_(["CONFIRMED", "BOARDED", "COMPLETED"]),
-        )
-    )
-    if ride.owner_id != current_user.id and not is_confirmed_participant:
+    ride = get_ride(db, ride_id)
+    rows = db.scalars(
+        select(RideParticipant)
+        .where(RideParticipant.ride_id == ride_id, RideParticipant.status.in_(ACTIVE_PARTICIPANT))
+        .options(selectinload(RideParticipant.user).joinedload(User.profile))
+    ).all()
+    if ride.owner_id != current_user.id and all(p.user_id != current_user.id for p in rows):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Authorized ride participants only")
 
-    rows = db.scalars(
-        select(RideParticipant).where(
-            RideParticipant.ride_id == ride_id,
-            RideParticipant.status.in_(["CONFIRMED", "BOARDED", "COMPLETED"]),
-        )
-    ).all()
     data = [
         {
             "id": p.id,
             "participation_code": p.participation_code,
             "user_id": p.user_id,
+            "user": public_profile(p.user, current_user),
             "seats_allocated": p.seats_allocated,
             "status": p.status,
         }
