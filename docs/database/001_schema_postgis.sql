@@ -2,6 +2,9 @@
 -- RideConnect — PostgreSQL 16 + PostGIS 3.4 Schema (v1.1)
 -- Student Ride Discovery & Sharing Platform (UPES & Dehradun Corridor)
 -- Models supported: EXISTING_CAB (Model A) & PERSONAL_VEHICLE (Model B)
+--
+-- FUTURE DESIGN: do not run this against the application's database. The real
+-- schema is defined by backend/app/models and created by the Alembic migrations.
 -- =============================================================================
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
