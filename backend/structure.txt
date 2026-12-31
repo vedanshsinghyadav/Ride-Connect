@@ -1,7 +1,8 @@
 backend/
 ├─ app/
 │  ├─ main.py
-│  ├─ core/        settings, database, security, rate limiting
+│  ├─ manage.py    commands for creating and removing admins
+│  ├─ core/        settings, database, security, email, rate limiting
 │  ├─ models/      auth, ride, participation, communication
 │  └─ modules/     auth, verification, vehicles, rides, discovery, places,
 │                  join_requests, contributions, chat, notifications

@@ -27,7 +27,8 @@ class RideStopIn(BaseModel):
 
 class RidePreferencesIn(BaseModel):
     female_only: bool = False
-    verified_students_only: bool = True
+    # A confirmed UPES email is enough to join unless the creator asks for an approved student ID.
+    verified_students_only: bool = False
     max_detour_meters: int = Field(default=1500, ge=0, le=15000)
     instructions: str | None = Field(default=None, max_length=500)
 

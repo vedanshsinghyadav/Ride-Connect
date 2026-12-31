@@ -1,7 +1,19 @@
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, LargeBinary, Numeric, SmallInteger, String, Text, UniqueConstraint
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    LargeBinary,
+    Numeric,
+    SmallInteger,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -119,6 +131,10 @@ class OTPVerification(Base):
         String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
     channel: Mapped[str] = mapped_column(String(10), nullable=False)  # EMAIL | SMS
+    # CONFIRM_EMAIL | RESET_PASSWORD. Codes from before resets existed all confirmed an email.
+    purpose: Mapped[str] = mapped_column(
+        String(20), default="CONFIRM_EMAIL", server_default="CONFIRM_EMAIL", nullable=False
+    )
     otp_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     attempts: Mapped[int] = mapped_column(SmallInteger, default=0, nullable=False)
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -128,12 +144,21 @@ class OTPVerification(Base):
 
 class StudentVerification(Base):
     __tablename__ = "student_verifications"
+    __table_args__ = (
+        # One waiting request per student.
+        Index(
+            "uq_student_verification_pending",
+            "user_id",
+            unique=True,
+            sqlite_where=text("status = 'PENDING'"),
+            postgresql_where=text("status = 'PENDING'"),
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     user_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    id_doc_object_key: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(
         String(20), default="PENDING", nullable=False
     )  # PENDING|APPROVED|REJECTED|EXPIRED
@@ -148,6 +173,19 @@ class StudentVerification(Base):
     )
 
     user: Mapped["User"] = relationship(back_populates="verifications", foreign_keys=[user_id])
+
+
+class StudentIdDocument(Base):
+    """A photo of a student ID, encrypted, and kept only until an admin decides."""
+
+    __tablename__ = "student_id_documents"
+
+    verification_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("student_verifications.id", ondelete="CASCADE"), primary_key=True
+    )
+    content_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    data_encrypted: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
 class AuditLog(Base):

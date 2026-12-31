@@ -1,8 +1,8 @@
 from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from jwt import PyJWTError
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -13,7 +13,6 @@ from app.core.security import (
     create_refresh_token,
     decode_token,
     encrypt_sensitive,
-    generate_otp_code,
     hash_password,
     sha256_hex,
     verify_password,
@@ -27,13 +26,16 @@ from app.models.auth import (
     UserRole,
     UserSession,
 )
+from app.modules.auth.codes import issue_code, send_code, use_code
 from app.modules.auth.dependencies import get_current_user
 from app.modules.auth.schemas import (
+    ForgotPasswordRequest,
     LoginHistoryOut,
     LoginRequest,
     RefreshRequest,
     RegisterRequest,
     RegisterResponse,
+    ResetPasswordRequest,
     SessionOut,
     TokenResponse,
     UserOut,
@@ -49,6 +51,15 @@ def _utcnow() -> datetime:
 
 def _ensure_aware(dt: datetime) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _send_or_discard(db: Session, user: User, row: OTPVerification, code: str) -> bool:
+    """Send a confirmation code. If that fails, forget it, so the student can ask again without waiting."""
+    if send_code(user.email, "CONFIRM_EMAIL", code):
+        return True
+    db.delete(row)
+    db.commit()
+    return False
 
 
 @router.post("/register", response_model=RegisterResponse, status_code=status.HTTP_201_CREATED)
@@ -90,16 +101,8 @@ def register_student(payload: RegisterRequest, db: Session = Depends(get_db)) ->
         ]
     )
 
-    otp_code = generate_otp_code()
-    settings = get_settings()
-    db.add(
-        OTPVerification(
-            user_id=user.id,
-            channel="EMAIL",
-            otp_hash=sha256_hex(otp_code),
-            expires_at=_utcnow() + timedelta(minutes=settings.OTP_EXPIRE_MINUTES),
-        )
-    )
+    db.flush()
+    code_row, code = issue_code(db, user, "CONFIRM_EMAIL")
     db.add(
         AuditLog(
             actor_id=user.id,
@@ -110,14 +113,19 @@ def register_student(payload: RegisterRequest, db: Session = Depends(get_db)) ->
         )
     )
     db.commit()
+    otp_sent = _send_or_discard(db, user, code_row, code)
 
     return RegisterResponse(
         user_id=user.id,
         email=user.email,
         is_email_verified=user.is_email_verified,
         is_verified_student=user.is_verified_student,
-        otp_sent=True,
-        message="Registration successful. Please verify your UPES email OTP.",
+        otp_sent=otp_sent,
+        message=(
+            "Registration successful. Please verify your UPES email OTP."
+            if otp_sent
+            else "Registration successful, but the email could not be sent. Log in and ask for a new code."
+        ),
     )
 
 
@@ -130,31 +138,7 @@ def verify_otp(payload: VerifyOTPRequest, request: Request, db: Session = Depend
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
-    otp_row = db.scalar(
-        select(OTPVerification)
-        .where(
-            OTPVerification.user_id == user.id,
-            OTPVerification.channel == payload.channel,
-            OTPVerification.consumed_at.is_(None),
-        )
-        .order_by(OTPVerification.created_at.desc())
-    )
-    if not otp_row:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No active OTP found")
-
-    settings = get_settings()
-    if _ensure_aware(otp_row.expires_at) < _utcnow():
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="OTP expired")
-
-    if otp_row.attempts >= settings.OTP_MAX_ATTEMPTS:
-        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Maximum OTP attempts exceeded")
-
-    if sha256_hex(payload.otp_code) != otp_row.otp_hash:
-        otp_row.attempts += 1
-        db.commit()
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid OTP code")
-
-    otp_row.consumed_at = _utcnow()
+    use_code(db, user, "CONFIRM_EMAIL", payload.otp_code, payload.channel)
     if payload.channel == "EMAIL":
         user.is_email_verified = True
     else:
@@ -162,6 +146,64 @@ def verify_otp(payload: VerifyOTPRequest, request: Request, db: Session = Depend
     db.commit()
 
     return {"verified": True, "channel": payload.channel}
+
+
+@router.post("/resend-otp")
+def resend_otp(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, bool]:
+    if current_user.is_email_verified:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email address is already confirmed")
+    issued = issue_code(db, current_user, "CONFIRM_EMAIL")
+    if not issued:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Please wait a minute between codes. At most five are sent each hour.",
+        )
+    db.commit()
+    if not _send_or_discard(db, current_user, *issued):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="The email could not be sent. Please try again."
+        )
+    return {"otp_sent": True}
+
+
+@router.post("/forgot-password", status_code=status.HTTP_202_ACCEPTED)
+def forgot_password(
+    payload: ForgotPasswordRequest, request: Request, background: BackgroundTasks, db: Session = Depends(get_db)
+) -> dict[str, str]:
+    """Email a reset code. The answer is the same whether or not the address has an account."""
+    ip_addr = request.client.host if request.client else "unknown"
+    rate_limiter.check(f"forgot:{ip_addr}", max_requests=20, window_seconds=3600)
+    user = db.scalar(select(User).where(User.email == str(payload.email).strip().lower()))
+    if user and user.deleted_at is None and user.account_status == "ACTIVE":
+        issued = issue_code(db, user, "RESET_PASSWORD")
+        db.commit()
+        if issued:
+            # Sent after answering, so the time taken does not reveal that the account exists.
+            background.add_task(send_code, user.email, "RESET_PASSWORD", issued[1])
+    return {"message": "If that address has an account, a code to choose a new password is on its way."}
+
+
+@router.post("/reset-password")
+def reset_password(payload: ResetPasswordRequest, request: Request, db: Session = Depends(get_db)) -> dict[str, bool]:
+    email = str(payload.email).strip().lower()
+    ip_addr = request.client.host if request.client else "unknown"
+    rate_limiter.check(f"reset:{ip_addr}:{email}", max_requests=5, window_seconds=600)
+    refused = HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="That code is wrong or has expired")
+    user = db.scalar(select(User).where(User.email == email))
+    if not user or user.deleted_at is not None or user.account_status != "ACTIVE":
+        raise refused
+    try:
+        use_code(db, user, "RESET_PASSWORD", payload.otp_code)
+    except HTTPException as exc:
+        raise refused from exc
+
+    user.password_hash = hash_password(payload.new_password)
+    # Reading the code proves the address is theirs.
+    user.is_email_verified = True
+    db.execute(update(UserSession).where(UserSession.user_id == user.id).values(is_revoked=True))
+    db.add(AuditLog(actor_id=user.id, action="PASSWORD_RESET", entity_type="USER", entity_id=user.id))
+    db.commit()
+    return {"password_changed": True}
 
 
 @router.post("/login", response_model=TokenResponse)

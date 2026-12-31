@@ -10,9 +10,9 @@ In development, and **not ready for real students**.
 
 | Part | Status |
 |---|---|
-| Backend API: accounts, rides, search, join requests, contributions, chat, in-app notifications | Working, with known gaps |
+| Backend API: accounts, student ID approval, rides, search, join requests, contributions, chat, in-app notifications | Working, with known gaps |
 | Frontend | Design preview with sample rides; not connected to the backend yet |
-| Verification emails, ID upload, email or push notifications | Not built |
+| Push notifications | Not built |
 | SOS alerts, trusted contacts, ratings, ride completion | Not built |
 | Android app, AI matching | Ideas only |
 
@@ -47,6 +47,24 @@ The API runs at <http://localhost:8000>, with interactive documentation at <http
 1. Uncomment `DATABASE_URL` in `.env`.
 2. Start the database from the repository root: `docker compose up -d postgres`
 3. Run `alembic upgrade head` from `backend/`.
+
+### Accounts and admins
+
+| A student who has | Can |
+|---|---|
+| Registered | Log in and confirm their email |
+| Confirmed their UPES email | Search, view and join rides, and upload a student ID |
+| Had their student ID approved by an admin | Also offer rides, and join rides limited to approved or female students |
+
+In development, emails are not sent. The codes appear in the server log instead. To send real email, fill in the `SMTP_` settings and `EMAIL_FROM` in `.env`.
+
+To create the first admin, register in the app, confirm the email, then run this from `backend/`:
+
+```powershell
+python -m app.manage make-admin your.name@stu.upes.ac.in
+```
+
+`remove-admin` takes the role away again. Student ID photos are encrypted, visible only to admins, and deleted as soon as an admin approves or rejects them.
 
 ### Kinds of ride
 

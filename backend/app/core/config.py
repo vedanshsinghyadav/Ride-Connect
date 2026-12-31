@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -33,6 +34,14 @@ class Settings(BaseSettings):
     OTP_EXPIRE_MINUTES: int = 10
     OTP_MAX_ATTEMPTS: int = 5
 
+    # Without SMTP_HOST, development prints emails in the server log instead of sending them.
+    SMTP_HOST: str = ""
+    SMTP_PORT: int = 587
+    SMTP_USERNAME: str = ""
+    SMTP_PASSWORD: str = ""
+    SMTP_SECURITY: Literal["starttls", "ssl", "none"] = "starttls"
+    EMAIL_FROM: str = ""
+
     CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000"
 
     @model_validator(mode="after")
@@ -42,6 +51,10 @@ class Settings(BaseSettings):
                 raise ValueError("JWT_SECRET_KEY must be overridden with >= 32 chars in non-development environments")
             if self.DATA_ENCRYPTION_KEY == _DEV_ENC_DEFAULT:
                 raise ValueError("DATA_ENCRYPTION_KEY must be overridden in non-development environments")
+            if not self.SMTP_HOST:
+                raise ValueError("SMTP_HOST must be set in non-development environments")
+        if self.SMTP_HOST and not self.EMAIL_FROM:
+            raise ValueError("EMAIL_FROM must be set when SMTP_HOST is")
         return self
 
     @property

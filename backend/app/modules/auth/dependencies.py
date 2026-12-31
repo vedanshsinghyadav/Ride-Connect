@@ -41,7 +41,15 @@ def require_roles(*required_roles: str):
     return _checker
 
 
-def require_verified_student(current_user: User = Depends(get_current_user)) -> User:
+def require_confirmed_email(current_user: User = Depends(get_current_user)) -> User:
+    """Enough to browse and join. Until then, anyone could be using someone else's UPES address."""
+    if not current_user.is_email_verified:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Confirm your UPES email address first")
+    return current_user
+
+
+def require_verified_student(current_user: User = Depends(require_confirmed_email)) -> User:
+    """Needed to offer a ride: an admin has approved the student's ID."""
     if not current_user.is_verified_student:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

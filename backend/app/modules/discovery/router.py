@@ -9,10 +9,10 @@ from app.core.database import get_db
 from app.core.responses import ok_response
 from app.models.auth import User
 from app.models.ride import Ride
-from app.modules.auth.dependencies import get_current_user
+from app.modules.auth.dependencies import require_confirmed_email
 from app.modules.discovery.matching import Wanted, match_route, wanted
 from app.modules.rides.schemas import RideType
-from app.modules.rides.service import serialize_ride
+from app.modules.rides.service import barred_reason, serialize_ride
 
 router = APIRouter(prefix="/discovery", tags=["Discovery & Matching"])
 
@@ -88,7 +88,7 @@ def search_rides(
     target_departure: datetime | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=50),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_confirmed_email),
     db: Session = Depends(get_db),
 ):
     _require_pair("pickup", pickup_lat, pickup_lng)
@@ -120,19 +120,14 @@ def search_rides(
         stmt = stmt.where(Ride.suggested_contribution <= max_contribution)
 
     candidates = db.scalars(stmt).all()
-    user_gender = current_user.profile.gender if current_user.profile else None
 
     results = []
     for ride in candidates:
-        prefs = ride.preferences
         # Hard safety & verification gates (AI/score never overrides these)
-        if prefs:
-            if prefs.female_only and user_gender != "FEMALE":
-                continue
-            if female_only is True and not prefs.female_only:
-                continue
-            if prefs.verified_students_only and not current_user.is_verified_student:
-                continue
+        if barred_reason(ride, current_user):
+            continue
+        if female_only is True and not (ride.preferences and ride.preferences.female_only):
+            continue
 
         distances = match_route(ride, start_point, end_point)
         if distances is None:
