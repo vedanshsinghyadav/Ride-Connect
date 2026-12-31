@@ -14,12 +14,12 @@ from app.core.responses import ok_response
 from app.models.auth import User
 from app.models.participation import ContributionAgreement, FareContribution, JoinRequest, RideParticipant
 from app.models.ride import Ride
-from app.modules.auth.dependencies import get_current_user, require_verified_student
+from app.modules.auth.dependencies import get_current_user, require_confirmed_email
 from app.modules.auth.profiles import public_profile
 from app.modules.contributions.service import fits_trip_cost
 from app.modules.notifications.service import notify, route
 from app.modules.rides.schemas import Money
-from app.modules.rides.service import ACTIVE_PARTICIPANT, get_ride, require_not_departed, require_owner
+from app.modules.rides.service import ACTIVE_PARTICIPANT, get_ride, require_allowed, require_not_departed, require_owner
 
 router = APIRouter(tags=["Join Requests & Participants"])
 
@@ -57,7 +57,7 @@ def _name(user: User) -> str:
 def send_join_request(
     ride_id: str,
     payload: JoinRequestCreate,
-    current_user: User = Depends(require_verified_student),
+    current_user: User = Depends(require_confirmed_email),
     db: Session = Depends(get_db),
 ):
     ride = get_ride(db, ride_id, lock=True)
@@ -66,13 +66,7 @@ def send_join_request(
     if ride.owner_id == current_user.id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Ride owner cannot request own ride")
 
-    if ride.preferences and ride.preferences.female_only:
-        gender = current_user.profile.gender if current_user.profile else None
-        if gender != "FEMALE":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, detail="Ride restricted by female-only preference"
-            )
-
+    require_allowed(ride, current_user)
     require_not_departed(ride)
     if ride.available_seats < payload.seats_requested:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="SEATS_UNAVAILABLE")
@@ -141,7 +135,7 @@ def list_my_join_requests(current_user: User = Depends(get_current_user), db: Se
                 "pickup_label": req.ride.pickup_label,
                 "destination_label": req.ride.destination_label,
                 "departure_at": iso(req.ride.departure_at),
-                "creator": public_profile(req.ride.owner, current_user),
+                "creator": public_profile(req.ride.owner, current_user, same_ride=req.status == "ACCEPTED"),
             },
         }
         for req, code, contribution_id in rows
@@ -370,7 +364,7 @@ def list_ride_participants(
             "id": p.id,
             "participation_code": p.participation_code,
             "user_id": p.user_id,
-            "user": public_profile(p.user, current_user),
+            "user": public_profile(p.user, current_user, same_ride=True),
             "seats_allocated": p.seats_allocated,
             "status": p.status,
         }

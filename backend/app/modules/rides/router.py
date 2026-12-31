@@ -12,7 +12,7 @@ from app.core.security import encrypt_sensitive
 from app.models.auth import User
 from app.models.participation import FareContribution, JoinRequest, RideParticipant
 from app.models.ride import ExternalBookingRef, Ride, RidePreference, RideStop, Vehicle
-from app.modules.auth.dependencies import get_current_user, require_verified_student
+from app.modules.auth.dependencies import get_current_user, require_confirmed_email, require_verified_student
 from app.modules.contributions.service import fits_trip_cost
 from app.modules.notifications.service import notify, route
 from app.modules.rides.schemas import RideCreateRequest, RideUpdateRequest
@@ -20,6 +20,7 @@ from app.modules.rides.service import (
     ACTIVE_PARTICIPANT,
     covers_every_seat,
     get_ride,
+    require_allowed,
     require_not_departed,
     require_owner,
     serialize_ride,
@@ -245,19 +246,14 @@ def list_my_rides(current_user: User = Depends(get_current_user), db: Session = 
 @router.get("/{ride_id}")
 def get_ride_details(
     ride_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_confirmed_email),
     db: Session = Depends(get_db),
 ):
     ride = get_ride(db, ride_id)
     is_owner = ride.owner_id == current_user.id
     if ride.ride_status == "DRAFT" and not is_owner:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride not found")
-    if not is_owner and ride.preferences:
-        user_gender = current_user.profile.gender if current_user.profile else None
-        if ride.preferences.female_only and user_gender != "FEMALE":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, detail="Ride restricted by female-only preference"
-            )
-        if ride.preferences.verified_students_only and not current_user.is_verified_student:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Verified student status required")
-    return ok_response("Ride retrieved", data=serialize_ride(ride, current_user))
+    if not is_owner:
+        require_allowed(ride, current_user)
+    same_ride = current_user.id in _passenger_ids(db, ride)
+    return ok_response("Ride retrieved", data=serialize_ride(ride, current_user, same_ride=same_ride))

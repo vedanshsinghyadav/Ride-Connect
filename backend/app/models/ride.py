@@ -43,6 +43,8 @@ class Vehicle(Base):
     )
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    owner: Mapped["User"] = relationship()
+
 
 class Ride(Base):
     __tablename__ = "rides"
@@ -131,7 +133,7 @@ class RidePreference(Base):
         String(36), ForeignKey("rides.id", ondelete="CASCADE"), unique=True, nullable=False
     )
     female_only: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    verified_students_only: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    verified_students_only: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     max_detour_meters: Mapped[int] = mapped_column(default=1500, nullable=False)
     instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
 

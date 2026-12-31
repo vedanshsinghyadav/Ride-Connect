@@ -28,14 +28,20 @@ def sha256_hex(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def encrypt_bytes(plaintext: bytes) -> bytes:
+    return Fernet(get_settings().DATA_ENCRYPTION_KEY.encode("utf-8")).encrypt(plaintext)
+
+
+def decrypt_bytes(ciphertext: bytes) -> bytes:
+    return Fernet(get_settings().DATA_ENCRYPTION_KEY.encode("utf-8")).decrypt(ciphertext)
+
+
 def encrypt_sensitive(plaintext: str) -> bytes:
-    key = get_settings().DATA_ENCRYPTION_KEY.encode("utf-8")
-    return Fernet(key).encrypt(plaintext.encode("utf-8"))
+    return encrypt_bytes(plaintext.encode("utf-8"))
 
 
 def decrypt_sensitive(ciphertext: bytes) -> str:
-    key = get_settings().DATA_ENCRYPTION_KEY.encode("utf-8")
-    return Fernet(key).decrypt(ciphertext).decode("utf-8")
+    return decrypt_bytes(ciphertext).decode("utf-8")
 
 
 def generate_otp_code() -> str:

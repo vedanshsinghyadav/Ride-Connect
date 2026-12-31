@@ -87,7 +87,7 @@ def _serialize_message(msg: Message, viewer: User) -> dict:
         "id": msg.id,
         "conversation_id": msg.conversation_id,
         "sender_id": msg.sender_id,
-        "sender": public_profile(msg.sender, viewer),
+        "sender": public_profile(msg.sender, viewer, same_ride=True),
         "message_kind": msg.message_kind,
         "body": msg.body,
         "created_at": iso(msg.created_at),

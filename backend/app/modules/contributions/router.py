@@ -90,7 +90,7 @@ def list_ride_contributions(
     data = [
         {
             "id": contrib.id,
-            "passenger": public_profile(participant.user, current_user),
+            "passenger": public_profile(participant.user, current_user, same_ride=True),
             "seats_allocated": participant.seats_allocated,
             "status": contrib.status,
             "agreed_amount": float(contrib.agreed_amount) if contrib.status in ("AGREED", "SETTLED") else None,

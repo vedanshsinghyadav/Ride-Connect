@@ -135,10 +135,13 @@ def test_student_verification_rbac_and_audit_log(client):
     ).json()
     student_headers = {"Authorization": f"Bearer {student_login['access_token']}"}
 
-    # Student submits private object key
+    # Student confirms their email, then uploads a photo of their ID
+    with SessionLocal() as db:
+        db.get(User, student_id).is_email_verified = True
+        db.commit()
     sub_resp = tc.post(
         "/api/v1/verification/student-id",
-        json={"id_doc_object_key": "student-ids/2026/aarav-id-card.png"},
+        files={"file": ("aarav-id-card.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 32, "image/png")},
         headers=student_headers,
     )
     assert sub_resp.status_code == 201

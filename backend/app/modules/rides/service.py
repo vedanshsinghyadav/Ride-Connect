@@ -36,17 +36,36 @@ def require_not_departed(ride: Ride) -> None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Ride has already departed")
 
 
+def barred_reason(ride: Ride, user: User) -> str | None:
+    """Why a student may not see or join a ride, or None if they may."""
+    prefs = ride.preferences
+    if not prefs:
+        return None
+    if prefs.female_only and (not user.profile or user.profile.gender != "FEMALE"):
+        return "Ride restricted by female-only preference"
+    # Gender is self-declared at registration, so a female-only ride also needs an ID an admin has approved.
+    if (prefs.female_only or prefs.verified_students_only) and not user.is_verified_student:
+        return "Verified student status required"
+    return None
+
+
+def require_allowed(ride: Ride, user: User) -> None:
+    reason = barred_reason(ride, user)
+    if reason:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=reason)
+
+
 def covers_every_seat(total_cost: Decimal, per_seat: Decimal, seats: int) -> bool:
     """Contributions split a cost; filling every seat must not collect more than the trip costs."""
     return per_seat * seats <= total_cost
 
 
-def serialize_ride(ride: Ride, viewer: User) -> dict:
+def serialize_ride(ride: Ride, viewer: User, *, same_ride: bool = False) -> dict:
     prefs = ride.preferences
     payload = {
         "id": ride.id,
         "owner_id": ride.owner_id,
-        "creator": public_profile(ride.owner, viewer),
+        "creator": public_profile(ride.owner, viewer, same_ride=same_ride),
         "ride_type": ride.ride_type,
         "ride_status": ride.ride_status,
         "pickup_label": ride.pickup_label,
@@ -71,7 +90,7 @@ def serialize_ride(ride: Ride, viewer: User) -> dict:
         ],
         "preferences": {
             "female_only": prefs.female_only if prefs else False,
-            "verified_students_only": prefs.verified_students_only if prefs else True,
+            "verified_students_only": prefs.verified_students_only if prefs else False,
             "max_detour_meters": prefs.max_detour_meters if prefs else 1500,
             "instructions": prefs.instructions if prefs else None,
         },

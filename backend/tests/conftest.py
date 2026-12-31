@@ -1,4 +1,5 @@
 import os
+import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -33,6 +34,8 @@ class Student:
 class Api:
     client: TestClient
     session: Callable[[], Session]
+    # Every email the app sent, as (recipient, subject, body).
+    outbox: list[tuple[str, str, str]] = field(default_factory=list)
     _count: int = field(default=0)
 
     def call(self, method: str, path: str, who: Student, expect: int | None = None, **kwargs) -> Any:
@@ -43,7 +46,13 @@ class Api:
         assert response.status_code == expect, response.text
         return response.json().get("data")
 
-    def student(self, name: str, *, gender: str = "MALE", verified: bool = True) -> Student:
+    def code_sent_to(self, email: str) -> str:
+        """The code in the newest email to this address."""
+        body = next(body for to, _, body in reversed(self.outbox) if to == email)
+        return re.search(r"\b\d{6}\b", body).group()
+
+    def student(self, name: str, *, gender: str = "MALE", verified: bool = True, confirmed: bool = True) -> Student:
+        """An account; `confirmed` means the email is confirmed, `verified` that an admin approved the student ID."""
         rate_limiter.reset()
         self._count += 1
         email = f"{name.lower().replace(' ', '.')}@stu.upes.ac.in"
@@ -59,12 +68,11 @@ class Api:
             "graduation_year": 2027,
         }
         user_id = self.client.post("/api/v1/auth/register", json=body).json()["user_id"]
-        if verified:
-            with self.session() as db:
-                user = db.get(User, user_id)
-                user.is_email_verified = True
-                user.is_verified_student = True
-                db.commit()
+        with self.session() as db:
+            user = db.get(User, user_id)
+            user.is_email_verified = confirmed
+            user.is_verified_student = verified
+            db.commit()
         login = self.client.post("/api/v1/auth/login", json={"email": email, "password": body["password"]})
         return Student(user_id, login.json()["access_token"])
 
@@ -116,7 +124,7 @@ def engine(tmp_path):
 
 
 @pytest.fixture()
-def api(engine):
+def api(engine, monkeypatch):
     rate_limiter.reset()
     Base.metadata.create_all(bind=engine)
     session = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
@@ -131,5 +139,7 @@ def api(engine):
     app = create_app()
     app.dependency_overrides[get_db] = _override_get_db
     with TestClient(app, raise_server_exceptions=False) as client:
-        yield Api(client, session)
+        api = Api(client, session)
+        monkeypatch.setattr("app.core.email.send_email", lambda *message: api.outbox.append(message))
+        yield api
     rate_limiter.reset()
