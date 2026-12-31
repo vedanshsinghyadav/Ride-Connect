@@ -3,7 +3,7 @@
 import math
 from dataclasses import dataclass
 
-from app.core.places import find_place
+from app.core.places import APPROXIMATE_ERROR_M, find_place, public_position
 from app.models.ride import Ride
 
 DEFAULT_RADIUS_M = 5000
@@ -23,6 +23,12 @@ class Point:
     label: str
     lat: float | None
     lng: float | None
+    approximate: bool = False
+
+
+def _public_point(label: str, lat: float | None, lng: float | None) -> Point:
+    """Searches use only what a searcher may see. Exact distances would give an exact position away."""
+    return Point(label, lat, lng) if lat is None or lng is None else Point(label, *public_position(lat, lng))
 
 
 @dataclass(frozen=True)
@@ -38,7 +44,8 @@ class Wanted:
         """Metres to a point that matches, or None if it does not. A match by name alone counts as 0."""
         if self.lat is not None and point.lat is not None:
             distance = haversine_meters(self.lat, self.lng, point.lat, point.lng)
-            return distance if distance <= self.radius_m else None
+            reach = self.radius_m + (APPROXIMATE_ERROR_M if point.approximate else 0)
+            return distance if distance <= reach else None
         return 0.0 if self.text and _same_name(self.text, point.label) else None
 
 
@@ -61,9 +68,9 @@ def wanted(text: str | None, lat: float | None, lng: float | None, radius_m: int
 def match_route(ride: Ride, pickup: Wanted | None, destination: Wanted | None) -> tuple[float, float] | None:
     """The closest pickup and drop on the ride's route, with the pickup first, or None if there is no such pair."""
     points = [
-        Point(ride.pickup_label, ride.pickup_lat, ride.pickup_lng),
-        *(Point(s.stop_label, s.stop_lat, s.stop_lng) for s in sorted(ride.stops, key=lambda s: s.stop_order)),
-        Point(ride.destination_label, ride.destination_lat, ride.destination_lng),
+        _public_point(ride.pickup_label, ride.pickup_lat, ride.pickup_lng),
+        *(_public_point(s.stop_label, s.stop_lat, s.stop_lng) for s in sorted(ride.stops, key=lambda s: s.stop_order)),
+        _public_point(ride.destination_label, ride.destination_lat, ride.destination_lng),
     ]
     pickups = [pickup.distance_to(p) if pickup else 0.0 for p in points]
     drops = [destination.distance_to(p) if destination else 0.0 for p in points]

@@ -1,9 +1,10 @@
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import PyJWTError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.rate_limit import rate_limiter
 from app.core.security import decode_token
 from app.models.auth import User
 
@@ -11,6 +12,7 @@ _bearer = HTTPBearer(auto_error=True)
 
 
 def get_current_user(
+    request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(_bearer),
     db: Session = Depends(get_db),
 ) -> User:
@@ -25,6 +27,12 @@ def get_current_user(
     user = db.get(User, payload["sub"])
     if not user or user.deleted_at is not None or user.account_status != "ACTIVE":
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Account inactive or unavailable")
+
+    # Far above normal use. Endpoints that send, store or search a lot set lower limits of their own.
+    if request.method == "GET":
+        rate_limiter.check(f"read:{user.id}", max_requests=300, window_seconds=60)
+    else:
+        rate_limiter.check(f"write:{user.id}", max_requests=60, window_seconds=60)
     return user
 
 

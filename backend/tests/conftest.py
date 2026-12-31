@@ -11,6 +11,9 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 
+# Before the app is imported, because it refuses to load without it.
+os.environ.setdefault("APP_ENV", "test")
+
 from app.core.database import Base, get_db
 from app.core.rate_limit import rate_limiter
 from app.main import create_app

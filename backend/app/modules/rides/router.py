@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.clock import as_utc, in_words
 from app.core.database import get_db
+from app.core.rate_limit import rate_limiter
 from app.core.responses import ok_response
 from app.core.security import encrypt_sensitive
 from app.models.auth import User
@@ -45,6 +46,7 @@ def create_ride(
     current_user: User = Depends(require_verified_student),
     db: Session = Depends(get_db),
 ):
+    rate_limiter.check(f"ride:{current_user.id}", max_requests=20, window_seconds=3600)
     dep_aware = as_utc(payload.departure_at)
     if dep_aware <= datetime.now(UTC):
         raise HTTPException(

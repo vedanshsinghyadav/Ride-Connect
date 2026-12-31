@@ -1,11 +1,13 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.clock import iso
 from app.core.database import get_db
+from app.core.rate_limit import rate_limiter
 from app.core.responses import ok_response
-from app.core.security import decrypt_sensitive, encrypt_sensitive, sha256_hex
+from app.core.security import decrypt_sensitive, encrypt_sensitive, keyed_hash
 from app.models.auth import AuditLog, User
 from app.models.ride import Vehicle
 from app.modules.auth.dependencies import get_current_user, require_confirmed_email, require_roles
@@ -28,11 +30,9 @@ def register_vehicle(
     current_user: User = Depends(require_confirmed_email),
     db: Session = Depends(get_db),
 ):
+    rate_limiter.check(f"vehicle:{current_user.id}", max_requests=10, window_seconds=3600)
     normalized_reg = payload.reg_number.strip().upper().replace(" ", "")
-    reg_hash = sha256_hex(normalized_reg)
-    if db.scalar(select(Vehicle).where(Vehicle.reg_number_hash == reg_hash)):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Vehicle already registered")
-
+    reg_hash = keyed_hash(normalized_reg)
     vehicle = Vehicle(
         owner_id=current_user.id,
         vehicle_kind=payload.vehicle_kind,
@@ -44,7 +44,11 @@ def register_vehicle(
         is_verified=False,
     )
     db.add(vehicle)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Vehicle already registered") from exc
     db.refresh(vehicle)
     return ok_response(
         "Vehicle registered; pending verification",

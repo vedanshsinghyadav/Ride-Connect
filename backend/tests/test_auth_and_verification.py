@@ -12,7 +12,7 @@ _tmp_db.close()
 os.environ["DATABASE_URL"] = f"sqlite:///{_tmp_db.name}"
 
 from app.core.database import Base, get_db  # noqa: E402
-from app.core.security import hash_password, sha256_hex  # noqa: E402
+from app.core.security import hash_password, keyed_hash  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.models.auth import AuditLog, OTPVerification, User, UserRole  # noqa: E402
 
@@ -80,7 +80,7 @@ def test_register_duplicate_and_otp_verification(client):
     with SessionLocal() as db:
         otp_row = db.scalar(select(OTPVerification))
         assert otp_row is not None
-        otp_row.otp_hash = sha256_hex("123456")
+        otp_row.otp_hash = keyed_hash("123456")
         db.commit()
 
     bad_otp = tc.post("/api/v1/auth/verify-otp", json={"email": "aarav.test@stu.upes.ac.in", "otp_code": "000000"})

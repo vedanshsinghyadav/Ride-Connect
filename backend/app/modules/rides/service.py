@@ -5,6 +5,7 @@ from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.core.clock import as_utc, iso
+from app.core.places import public_position
 from app.models.auth import User
 from app.models.ride import Ride
 from app.modules.auth.profiles import public_profile
@@ -61,7 +62,16 @@ def covers_every_seat(total_cost: Decimal, per_seat: Decimal, seats: int) -> boo
 
 
 def serialize_ride(ride: Ride, viewer: User, *, same_ride: bool = False) -> dict:
+    """What `viewer` may see. Exact positions are for the creator and, with `same_ride`, accepted passengers."""
     prefs = ride.preferences
+    exact = same_ride or viewer.id == ride.owner_id
+
+    def position(lat: float | None, lng: float | None) -> tuple[float | None, float | None]:
+        return (lat, lng) if exact or lat is None or lng is None else public_position(lat, lng)[:2]
+
+    pickup = position(ride.pickup_lat, ride.pickup_lng)
+    destination = position(ride.destination_lat, ride.destination_lng)
+    stops = [(s, *position(s.stop_lat, s.stop_lng)) for s in ride.stops]
     payload = {
         "id": ride.id,
         "owner_id": ride.owner_id,
@@ -69,11 +79,12 @@ def serialize_ride(ride: Ride, viewer: User, *, same_ride: bool = False) -> dict
         "ride_type": ride.ride_type,
         "ride_status": ride.ride_status,
         "pickup_label": ride.pickup_label,
-        "pickup_lat": ride.pickup_lat,
-        "pickup_lng": ride.pickup_lng,
+        "pickup_lat": pickup[0],
+        "pickup_lng": pickup[1],
         "destination_label": ride.destination_label,
-        "destination_lat": ride.destination_lat,
-        "destination_lng": ride.destination_lng,
+        "destination_lat": destination[0],
+        "destination_lng": destination[1],
+        "exact_positions": exact,
         "departure_at": iso(ride.departure_at),
         "total_seats": ride.total_seats,
         "available_seats": ride.available_seats,
@@ -83,10 +94,10 @@ def serialize_ride(ride: Ride, viewer: User, *, same_ride: bool = False) -> dict
             {
                 "stop_order": s.stop_order,
                 "stop_label": s.stop_label,
-                "stop_lat": s.stop_lat,
-                "stop_lng": s.stop_lng,
+                "stop_lat": lat,
+                "stop_lng": lng,
             }
-            for s in ride.stops
+            for s, lat, lng in stops
         ],
         "preferences": {
             "female_only": prefs.female_only if prefs else False,

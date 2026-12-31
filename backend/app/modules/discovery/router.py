@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.core.clock import as_utc, indian_day
 from app.core.database import get_db
+from app.core.rate_limit import rate_limiter
 from app.core.responses import ok_response
 from app.models.auth import User
 from app.models.ride import Ride
@@ -49,9 +50,9 @@ def _score_ride(
 
     explanations = [f"{ride.available_seats} seat(s) available"]
     if destination:
-        explanations.insert(0, f"Destination within {round(dest_dist)}m")
+        explanations.insert(0, f"Destination about {round(dest_dist)}m away")
     if pickup:
-        explanations.insert(0, f"Pickup within {round(pickup_dist)}m")
+        explanations.insert(0, f"Pickup about {round(pickup_dist)}m away")
     if ride.stops:
         explanations.append(f"Matches route with {len(ride.stops)} intermediate stop(s)")
 
@@ -91,6 +92,7 @@ def search_rides(
     current_user: User = Depends(require_confirmed_email),
     db: Session = Depends(get_db),
 ):
+    rate_limiter.check(f"search:{current_user.id}", max_requests=60, window_seconds=60)
     _require_pair("pickup", pickup_lat, pickup_lng)
     _require_pair("dest", dest_lat, dest_lng)
     start_point = wanted(pickup, pickup_lat, pickup_lng, radius_m)

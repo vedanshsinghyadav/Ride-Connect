@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -25,7 +26,17 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
 
 
 def sha256_hex(value: str) -> str:
+    """Only for long random values such as tokens. Anything short enough to guess needs keyed_hash."""
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def keyed_hash(value: str) -> str:
+    """For looking up short values. Without the server's key, trying every possible one reveals nothing.
+
+    The key goes over the plain hash because migration 0004 had only plain hashes to convert.
+    """
+    key = get_settings().LOOKUP_HASH_KEY.encode("utf-8")
+    return hmac.new(key, sha256_hex(value).encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def encrypt_bytes(plaintext: bytes) -> bytes:

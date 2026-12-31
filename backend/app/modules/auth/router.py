@@ -3,17 +3,19 @@ from datetime import UTC, datetime, timedelta
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from jwt import PyJWTError
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.rate_limit import rate_limiter
+from app.core.rate_limit import client_ip, rate_limiter
 from app.core.security import (
     create_access_token,
     create_refresh_token,
     decode_token,
     encrypt_sensitive,
     hash_password,
+    keyed_hash,
     sha256_hex,
     verify_password,
 )
@@ -62,13 +64,24 @@ def _send_or_discard(db: Session, user: User, row: OTPVerification, code: str) -
     return False
 
 
+def _flush_new_account(db: Session) -> None:
+    """Save, or refuse if the same email or SAP ID was registered since it was checked."""
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email or SAP ID already registered") from exc
+
+
 @router.post("/register", response_model=RegisterResponse, status_code=status.HTTP_201_CREATED)
-def register_student(payload: RegisterRequest, db: Session = Depends(get_db)) -> RegisterResponse:
+def register_student(payload: RegisterRequest, request: Request, db: Session = Depends(get_db)) -> RegisterResponse:
+    # Generous, because a whole campus can share one address.
+    rate_limiter.check(f"register:{client_ip(request)}", max_requests=100, window_seconds=3600)
     existing_email = db.scalar(select(User).where(User.email == payload.email))
     if existing_email:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email already registered")
 
-    sap_hash = sha256_hex(payload.sap_id.strip())
+    sap_hash = keyed_hash(payload.sap_id.strip())
     existing_sap = db.scalar(select(StudentProfile).where(StudentProfile.sap_id_hash == sap_hash))
     if existing_sap:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="SAP ID already registered")
@@ -82,7 +95,7 @@ def register_student(payload: RegisterRequest, db: Session = Depends(get_db)) ->
         is_verified_student=False,
     )
     db.add(user)
-    db.flush()
+    _flush_new_account(db)
 
     # A student account can act as both Passenger and Ride Owner (never a commercial fleet role)
     db.add_all(
@@ -101,7 +114,7 @@ def register_student(payload: RegisterRequest, db: Session = Depends(get_db)) ->
         ]
     )
 
-    db.flush()
+    _flush_new_account(db)
     code_row, code = issue_code(db, user, "CONFIRM_EMAIL")
     db.add(
         AuditLog(
@@ -132,7 +145,8 @@ def register_student(payload: RegisterRequest, db: Session = Depends(get_db)) ->
 @router.post("/verify-otp", status_code=status.HTTP_200_OK)
 def verify_otp(payload: VerifyOTPRequest, request: Request, db: Session = Depends(get_db)) -> dict[str, str | bool]:
     email = str(payload.email).strip().lower()
-    ip_addr = request.client.host if request.client else "unknown"
+    ip_addr = client_ip(request)
+    rate_limiter.check(f"otp:{ip_addr}", max_requests=100, window_seconds=600)
     rate_limiter.check(f"otp:{ip_addr}:{email}", max_requests=5, window_seconds=600)
     user = db.scalar(select(User).where(User.email == email))
     if not user:
@@ -171,7 +185,7 @@ def forgot_password(
     payload: ForgotPasswordRequest, request: Request, background: BackgroundTasks, db: Session = Depends(get_db)
 ) -> dict[str, str]:
     """Email a reset code. The answer is the same whether or not the address has an account."""
-    ip_addr = request.client.host if request.client else "unknown"
+    ip_addr = client_ip(request)
     rate_limiter.check(f"forgot:{ip_addr}", max_requests=20, window_seconds=3600)
     user = db.scalar(select(User).where(User.email == str(payload.email).strip().lower()))
     if user and user.deleted_at is None and user.account_status == "ACTIVE":
@@ -186,7 +200,8 @@ def forgot_password(
 @router.post("/reset-password")
 def reset_password(payload: ResetPasswordRequest, request: Request, db: Session = Depends(get_db)) -> dict[str, bool]:
     email = str(payload.email).strip().lower()
-    ip_addr = request.client.host if request.client else "unknown"
+    ip_addr = client_ip(request)
+    rate_limiter.check(f"reset:{ip_addr}", max_requests=100, window_seconds=600)
     rate_limiter.check(f"reset:{ip_addr}:{email}", max_requests=5, window_seconds=600)
     refused = HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="That code is wrong or has expired")
     user = db.scalar(select(User).where(User.email == email))
@@ -209,8 +224,11 @@ def reset_password(payload: ResetPasswordRequest, request: Request, db: Session 
 @router.post("/login", response_model=TokenResponse)
 def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)) -> TokenResponse:
     email = str(payload.email).strip().lower()
-    ip_addr = request.client.host if request.client else "unknown"
+    ip_addr = client_ip(request)
     rate_limiter.check(f"login:{ip_addr}:{email}", max_requests=10, window_seconds=900)
+    # Stops one password being tried on many accounts. Only failures count, as a campus can share one address.
+    failures = {"key": f"login-failed:{ip_addr}", "max_requests": 100, "window_seconds": 900}
+    rate_limiter.check(**failures, count=False)
     user = db.scalar(select(User).where(User.email == email))
     user_agent = request.headers.get("user-agent")
 
@@ -224,6 +242,7 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
     suspicious = len(recent_failures) >= 3
 
     if not user or not verify_password(payload.password, user.password_hash):
+        rate_limiter.allow(**failures)
         db.add(
             LoginHistory(
                 user_id=user.id if user else None,
