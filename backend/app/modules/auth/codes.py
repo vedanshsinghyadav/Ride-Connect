@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.core import email
 from app.core.clock import as_utc
 from app.core.config import get_settings
-from app.core.security import generate_otp_code, sha256_hex
+from app.core.security import generate_otp_code, keyed_hash
 from app.models.auth import OTPVerification, User
 
 logger = logging.getLogger(__name__)
@@ -49,7 +49,7 @@ def issue_code(db: Session, user: User, purpose: Purpose) -> tuple[OTPVerificati
         user_id=user.id,
         channel="EMAIL",
         purpose=purpose,
-        otp_hash=sha256_hex(code),
+        otp_hash=keyed_hash(code),
         expires_at=now + timedelta(minutes=get_settings().OTP_EXPIRE_MINUTES),
     )
     db.add(row)
@@ -93,7 +93,7 @@ def use_code(db: Session, user: User, purpose: Purpose, code: str, channel: str 
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="OTP expired")
     if row.attempts >= get_settings().OTP_MAX_ATTEMPTS:
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Maximum OTP attempts exceeded")
-    if sha256_hex(code) != row.otp_hash:
+    if keyed_hash(code) != row.otp_hash:
         row.attempts += 1
         db.commit()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid OTP code")

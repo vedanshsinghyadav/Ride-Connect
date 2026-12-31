@@ -176,7 +176,12 @@ def test_make_admin_needs_a_confirmed_account(api):
 
 
 def test_production_refuses_to_start_without_email():
-    keys = {"APP_ENV": "production", "JWT_SECRET_KEY": "x" * 40, "DATA_ENCRYPTION_KEY": "another-key"}
+    keys = {
+        "APP_ENV": "production",
+        "JWT_SECRET_KEY": "x" * 40,
+        "DATA_ENCRYPTION_KEY": "another-key",
+        "LOOKUP_HASH_KEY": "h" * 40,
+    }
     with pytest.raises(ValidationError, match="SMTP_HOST"):
         Settings(_env_file=None, **keys)
     Settings(_env_file=None, SMTP_HOST="smtp.example.com", EMAIL_FROM="rides@example.com", **keys)

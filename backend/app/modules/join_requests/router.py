@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.core.clock import iso
 from app.core.database import get_db
+from app.core.rate_limit import rate_limiter
 from app.core.responses import ok_response
 from app.models.auth import User
 from app.models.participation import ContributionAgreement, FareContribution, JoinRequest, RideParticipant
@@ -60,6 +61,7 @@ def send_join_request(
     current_user: User = Depends(require_confirmed_email),
     db: Session = Depends(get_db),
 ):
+    rate_limiter.check(f"join:{current_user.id}", max_requests=30, window_seconds=3600)
     ride = get_ride(db, ride_id, lock=True)
     if ride.ride_status != "PUBLISHED":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Published ride not found")

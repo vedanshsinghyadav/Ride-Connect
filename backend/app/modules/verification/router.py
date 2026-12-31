@@ -6,6 +6,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
+from app.core.rate_limit import rate_limiter
 from app.core.security import decrypt_bytes, encrypt_bytes
 from app.models.auth import AuditLog, StudentIdDocument, StudentVerification, User, UserRole
 from app.modules.auth.dependencies import get_current_user, require_confirmed_email, require_roles
@@ -46,6 +47,7 @@ def submit_student_id(
     """Upload a photo of a student ID. Only admins can see it, and it is deleted once they decide."""
     if current_user.is_verified_student:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Student ID already approved")
+    rate_limiter.check(f"student-id:{current_user.id}", max_requests=10, window_seconds=3600)
     data = file.file.read(MAX_PHOTO_BYTES + 1)
     if len(data) > MAX_PHOTO_BYTES:
         raise HTTPException(status_code=413, detail="Photo must be 5 MB or smaller")

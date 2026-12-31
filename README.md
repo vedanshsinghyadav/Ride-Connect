@@ -42,6 +42,8 @@ The API runs at <http://localhost:8000>, with interactive documentation at <http
 
 `alembic upgrade head` creates the database tables. Run it again whenever you pull new migrations.
 
+The backend does not start without `APP_ENV`, which `.env.example` sets to `development`. That mode uses keys printed in this repository, so never use it on a server that others can reach.
+
 ### Use PostgreSQL
 
 1. Uncomment `DATABASE_URL` in `.env`.
@@ -65,6 +67,18 @@ python -m app.manage make-admin your.name@stu.upes.ac.in
 ```
 
 `remove-admin` takes the role away again. Student ID photos are encrypted, visible only to admins, and deleted as soon as an admin approves or rejects them.
+
+### Before putting it on a server
+
+- Set `APP_ENV` to `staging` or `production`, and set the three keys and the `SMTP_` settings described in `.env.example`.
+- Keep a copy of `LOOKUP_HASH_KEY` and never change it. SAP IDs and vehicle numbers can no longer be looked up without it, so duplicates would go unnoticed.
+- Back up the database before running migration 0004. It cannot be undone once there are accounts.
+- Run one server process. Rate limits and live chat are kept in memory and are not shared between processes.
+- Behind a proxy, start uvicorn with `--proxy-headers` and `--forwarded-allow-ips` set to the proxy's address. Otherwise all visitors share the proxy's rate limit.
+
+### Exact locations
+
+Only a ride's creator and accepted passengers see its exact positions. Everyone else sees listed public places as they are, and any other point rounded to about 1 km. Names are shown as typed, so creators should not put a home address in one.
 
 ### Kinds of ride
 

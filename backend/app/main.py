@@ -1,5 +1,9 @@
-from fastapi import FastAPI, Request
+import logging
+
+from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import DataError
 
 from app.core.config import get_settings
 from app.modules.auth.router import router as auth_router
@@ -12,6 +16,8 @@ from app.modules.places.router import router as places_router
 from app.modules.rides.router import router as rides_router
 from app.modules.vehicles.router import router as vehicles_router
 from app.modules.verification.router import router as verification_router
+
+logger = logging.getLogger(__name__)
 
 
 def create_app() -> FastAPI:
@@ -39,6 +45,15 @@ def create_app() -> FastAPI:
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         return response
+
+    @app.exception_handler(DataError)
+    async def refuse_unstorable_text(request: Request, exc: DataError) -> JSONResponse:
+        """PostgreSQL cannot store some input, such as text with a null character. That is not a server fault."""
+        logger.warning("Refused data the database cannot store: %s", exc.orig)
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            content={"detail": "The request contains a value that cannot be stored"},
+        )
 
     @app.get(f"{settings.API_V1_PREFIX}/health", tags=["System"])
     async def health_check() -> dict[str, str]:

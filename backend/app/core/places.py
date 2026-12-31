@@ -32,7 +32,21 @@ PLACES = (
     Place("Chandigarh", 30.7163, 76.7427, 12000),
 )
 
+# Two decimals are squares of about 1 km, so a rounded point is at most this far from the real one.
+APPROXIMATE_ERROR_M = 800
+_PUBLIC_POSITIONS = {(place.lat, place.lng) for place in PLACES}
+
 _BY_NAME = {name.casefold(): place for place in PLACES for name in (place.name, *place.aliases)}
+
+
+def public_position(lat: float, lng: float) -> tuple[float, float, bool]:
+    """A position that anyone may see, and whether it is only approximate.
+
+    Listed places are public already. Any other point may be someone's home, so it is rounded.
+    """
+    if (lat, lng) in _PUBLIC_POSITIONS:
+        return lat, lng, False
+    return round(lat, 2), round(lng, 2), True
 
 
 def find_place(text: str) -> Place | None:

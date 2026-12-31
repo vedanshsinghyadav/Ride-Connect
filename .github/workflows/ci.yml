@@ -36,6 +36,7 @@ jobs:
       - run: pytest -q
       - name: Migrations apply to PostgreSQL and match the models
         env:
+          APP_ENV: test
           DATABASE_URL: postgresql+psycopg://rideconnect_ci:ci_only_password@localhost:5432/rideconnect
         run: |
           alembic upgrade head
